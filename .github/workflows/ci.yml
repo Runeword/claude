@@ -32,7 +32,7 @@ jobs:
       # when the job ends: the GitHub App the terminal's CI uses, its secrets
       # set on this repository too, as Actions and as Dependabot secrets (a run
       # Dependabot triggers sees only the latter).
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: inputs-token
         with:
           client-id: ${{ secrets.INPUTS_APP_CLIENT_ID }}
