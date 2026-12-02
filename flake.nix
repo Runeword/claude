@@ -10,8 +10,7 @@
   # ssh agent, from a claude-sandbox session too. The ref is spelled out because
   # the session's git shim refuses the ls-remote nix would use to find the
   # default branch, and shallow=1 skips the history, which a github: input never
-  # had. A flake that takes this one as an input (github:Runeword/terminal) has
-  # them follow its own.
+  # had. A flake that takes this one as an input has them follow its own.
   inputs.permeance.url = "git+ssh://git@github.com/Runeword/permeance?ref=main&shallow=1";
   inputs.permeance.inputs.nixpkgs.follows = "nixpkgs";
 
