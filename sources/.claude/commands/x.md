@@ -1,16 +1,19 @@
 ---
 description: Ask a panel of 3 to 5 independent expert subagents, then answer with the principles they agree on, their sources, and one pick
-argument-hint: "<question>"
+argument-hint: "[--low|--medium|--high|--xhigh|--max] <question>"
 disable-model-invocation: true
 ---
 
 Run an expert panel on this question: $ARGUMENTS
 
-If no question is given, use the open question in this conversation.
+If that starts with an effort flag (--low, --medium, --high, --xhigh or
+--max), take the flag off the question and use it in step 1. If no question
+is given, use the open question in this conversation.
 
 1. Launch 3 fresh general-purpose subagents in one message, so they run in
-   parallel. Not forks: a fork starts with this conversation and echoes it.
-   Go up to 5 only if the question needs more than 3 distinct angles.
+   parallel, at the flag's effort level if one was given. Not forks: a fork
+   starts with this conversation and echoes it. Go up to 5 only if the
+   question needs more than 3 distinct angles.
 2. Give each one a different angle that fits the question. One of them is a
    devil's advocate.
 3. Give each the same brief: the question, the constraints, and what this
