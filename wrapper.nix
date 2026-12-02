@@ -1,13 +1,13 @@
 # The claude wrapper: Claude Code with this repository's config (sources/.claude)
 # and the tools its settings, hooks and plugins call on its PATH. flake.nix
-# builds it through lib.mkClaude, for packages.default and for consumers such as
-# github:Runeword/terminal.
+# builds it through lib.mkClaude, for packages.default and for flakes that take
+# this one as an input.
 {
   pkgs,
   files,
   permeance,
   # The git that the git shim runs once a command passes the allowlist:
-  # nixpkgs' by default, the terminal's wrapped one (its bundled config) there.
+  # nixpkgs' by default, or a consumer's own.
   git,
   nixpkgs,
   nix-index-database,
@@ -15,7 +15,7 @@
   # claude's PATH for claude-format.
   lefthook,
   # The lefthook hooks of that repository, as its dev shell enables them (a
-  # lefthook-hooks.nix): this one's by default, the terminal's there.
+  # lefthook-hooks.nix): this one's by default, or a consumer's own.
   lefthookHooks,
   # github:Runeword/claude-sandbox's packages for this system.
   claudeSandbox,
@@ -146,8 +146,8 @@ let
     pkgs.socat
   ];
 
-  # The config tree the launcher reads, and the copy of it the terminal's
-  # claude.bash provisions each claude profile from (its rules/ and commands/
+  # The config tree the launcher reads, and the copy of it claude-launch
+  # provisions each claude profile from (its rules/ and commands/
   # linked, settings.json merged with this OS's overlay) and loads the plugins
   # from, unless CLAUDE_SOURCES_ROOT names a live one.
   config = files.mkConfig "claude-config" [
