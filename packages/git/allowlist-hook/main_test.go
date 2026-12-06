@@ -3,8 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,23 +23,18 @@ func wantDecision(t *testing.T, cmd string, wantErr bool) {
 	}
 }
 
-// withAllowlist points the allowlist's TOML extension at a file holding toml
-// for the rest of the test, or at nothing when toml is empty.
-func withAllowlist(t *testing.T, toml string) {
+// withExtras sets the subcommands allowed on top of the defaults to list for
+// the rest of the test, as main does with the list its build compiled in.
+func withExtras(t *testing.T, list ...string) {
 	t.Helper()
-	if toml == "" {
-		t.Setenv(policy.EnvConfigPath, "")
-		return
+	if err := policy.SetExtras(list); err != nil {
+		t.Fatalf("SetExtras(%q): %v", list, err)
 	}
-	path := filepath.Join(t.TempDir(), "git-allowlist.toml")
-	if err := os.WriteFile(path, []byte(toml), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(policy.EnvConfigPath, path)
+	t.Cleanup(func() { _ = policy.SetExtras(nil) })
 }
 
 func TestCheckCommand(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		cmd     string
@@ -240,34 +234,78 @@ func TestDecide(t *testing.T) {
 	}
 }
 
-func TestConfigAllowExtra(t *testing.T) {
+func TestExtras(t *testing.T) {
 	tests := []struct {
 		name    string
-		toml    string
+		extras  []string
 		cmd     string
 		wantErr bool
 	}{
-		{"unset env still denies push", "", "git push", true},
-		{"allow push", `allow = ["push"]`, "git push", false},
-		{"allow multiple", `allow = ["push", "fetch"]`, "git fetch", false},
-		{"empty list still denies", `allow = []`, "git push", true},
-		{"unknown still denied", `allow = ["push"]`, "git rebase main", true},
-		{"defaults still allowed", `allow = ["push"]`, "git status", false},
-		{"malformed toml falls back to defaults", `allow = [`, "git push", true},
-		{"malformed toml does not break defaults", `allow = [`, "git status", false},
-		// An allowlisted subcommand still cannot smuggle a config-injection flag.
-		{"allowlisted push still rejects -c", `allow = ["push"]`, "git -c core.pager=!sh push", true},
-		// tag is a default, read-only whatever the TOML says.
-		{"malformed toml keeps tag reads", `allow = [`, "git tag -l", false},
-		{"listed tag still cannot create", `allow = ["tag"]`, "git tag v1.0", true},
-		// So is branch.
-		{"listed branch still cannot delete", `allow = ["branch"]`, "git branch -D topic", true},
+		{"no extras denies push", nil, "git push", true},
+		{"push extra allows push", []string{"push"}, "git push", false},
+		{"one of several extras", []string{"push", "fetch"}, "git fetch", false},
+		{"what no extra names is denied", []string{"push"}, "git commit -m x", true},
+		{"defaults still allowed", []string{"push"}, "git status", false},
+		// An extra still cannot smuggle a config-injection flag.
+		{"push extra still rejects -c", []string{"push"}, "git -c core.pager=!sh push", true},
+		// tag and branch are defaults, read-only whatever the extras.
+		{"tag still lists", []string{"push"}, "git tag -l", false},
+		{"tag still cannot create", []string{"push"}, "git tag v1.0", true},
+		{"branch still cannot delete", []string{"push"}, "git branch -D topic", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			withAllowlist(t, tt.toml)
+			withExtras(t, tt.extras...)
 			wantDecision(t, tt.cmd, tt.wantErr)
+		})
+	}
+}
+
+// TestRefusedExtras: when the policy refuses the list a build compiled in,
+// every git call is a deny, a default included, and other commands still run.
+func TestRefusedExtras(t *testing.T) {
+	t.Cleanup(func() { _ = policy.SetExtras(nil) })
+	if err := policy.SetExtras([]string{"tag"}); err == nil {
+		t.Fatal("SetExtras accepted a default")
+	}
+	wantDecision(t, "git status", true)
+	wantDecision(t, "ls -la", false)
+}
+
+func TestRunArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		extras   []string
+		refused  bool
+		args     []string
+		wantCode int
+		wantOut  []string
+	}{
+		{"list", []string{"stash", "add"}, false, []string{"--list"}, 0, []string{"add", "stash", "status"}},
+		{"list a refused list", nil, true, []string{"--list"}, 1, nil},
+		{"unknown flag", nil, false, []string{"--help"}, 2, nil},
+		{"more than one argument", nil, false, []string{"--list", "x"}, 2, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withExtras(t, tt.extras...)
+			if tt.refused {
+				_ = policy.SetExtras([]string{""})
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runArgs(tt.args, &stdout, &stderr); code != tt.wantCode {
+				t.Fatalf("runArgs(%q) = %d, want %d (stderr: %s)", tt.args, code, tt.wantCode, stderr.String())
+			}
+			lines := strings.Fields(stdout.String())
+			for _, want := range tt.wantOut {
+				if !slices.Contains(lines, want) {
+					t.Errorf("runArgs(%q) wrote %q, missing %q", tt.args, lines, want)
+				}
+			}
+			if tt.wantCode != 0 && stdout.Len() > 0 {
+				t.Errorf("runArgs(%q) failed but wrote %q", tt.args, stdout.String())
+			}
 		})
 	}
 }
@@ -276,7 +314,7 @@ func TestExecCapableFlags(t *testing.T) {
 	// Allowlist the transport/write subcommands whose exec-capable flags are the
 	// point of the test, so each case reaches the flag check rather than being
 	// denied earlier for an out-of-allowlist subcommand.
-	withAllowlist(t, `allow = ["fetch", "rebase", "grep", "push"]`)
+	withExtras(t, "fetch", "rebase", "push")
 
 	tests := []struct {
 		name    string
@@ -329,7 +367,7 @@ func TestExecCapableFlags(t *testing.T) {
 }
 
 func TestGitRemote(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		cmd     string
@@ -362,7 +400,7 @@ func TestGitRemote(t *testing.T) {
 }
 
 func TestGitBranch(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		cmd     string
@@ -402,7 +440,7 @@ func TestGitBranch(t *testing.T) {
 }
 
 func TestGitTag(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		cmd     string
@@ -444,7 +482,7 @@ func TestGitTag(t *testing.T) {
 }
 
 func TestGlobalFlagDynamicValue(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		cmd     string
