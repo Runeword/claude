@@ -43,6 +43,25 @@ let
   exploreAgents = builtins.toJSON {
     Explore = import ./packages/explore-guard/agent.nix { guard = claudeExploreGuard; };
   };
+  # The subcommands the git guard allows on top of its defaults:
+  # .claude/git-allowlist.toml in the config tree, read here, at build time, and
+  # compiled into both binaries, so that neither a live tree nor a session's
+  # environment can widen the list a running claude enforces. A key other than
+  # allow fails the evaluation, and an entry the binaries refuse fails their
+  # build (packages/git). A tree without the file allows the defaults alone.
+  gitAllowlist =
+    let
+      file = files.source ".claude/git-allowlist.toml";
+      parsed = if builtins.pathExists file then builtins.fromTOML (builtins.readFile file) else { };
+      unknown = builtins.attrNames (builtins.removeAttrs parsed [ "allow" ]);
+      allow = parsed.allow or [ ];
+    in
+    if unknown != [ ] then
+      throw "git-allowlist.toml: unknown key ${builtins.toJSON unknown}; it holds allow alone"
+    else if !builtins.isList allow then
+      throw "git-allowlist.toml: allow must be a list of subcommands"
+    else
+      allow;
   # The git guard: the shim and the PreToolUse hook (packages/git). The shim runs
   # the wrapped git so config (excludesFile, pager, includes, GIT_CONFIG_GLOBAL)
   # applies whether git is invoked from claude or from the interactive shell.
@@ -50,6 +69,7 @@ let
   gitGuard = import ./packages/git {
     inherit pkgs;
     realGit = "${git}/bin/git";
+    allow = gitAllowlist;
   };
   gitAllowlistHook = gitGuard.git-allowlist-hook;
   gitShim = gitGuard.git-shim;
@@ -163,7 +183,6 @@ let
     # The per-OS sandbox overlays claude.bash merges into each profile.
     ".claude/settings.linux.json"
     ".claude/settings.darwin.json"
-    ".claude/git-allowlist.toml"
 
     # Renamed and installed under bin/ so it's PATH-resolvable from
     # settings.json hooks (which invoke it as `claude-format`).
@@ -204,9 +223,6 @@ let
       # store, which no session can edit.
       namespace = "CLAUDE_SOURCES";
       inherit pathPrefix;
-      configEnv = {
-        CLAUDE_GIT_ALLOWLIST_CONFIG = ".claude/git-allowlist.toml";
-      };
       staticEnv = {
         RTK_TELEMETRY_DISABLED = "1";
         # The nixpkgs claude runs missing commands from: this flake's locked
@@ -230,8 +246,10 @@ let
       ]
       ++ denyPlaywrightUnsafe
       ++ [
+        # perm.file: the launcher refuses a tree without it, rather than start
+        # claude without the hooks it registers, the git guard's among them.
         "--settings"
-        "${permeance.root}/.claude/settings.json"
+        "${permeance.file ".claude/settings.json"}"
         "--setting-sources"
         "user,project,local"
         "--agents"
@@ -240,7 +258,7 @@ let
     };
     passthru.tests.smoke = permeance.tests.mkSmoke {
       name = "claude";
-      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted and turn auto-compact off, git-allowlist-hook blocks when it can't run, the git hook and shim, with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
+      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted and turn auto-compact off, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
       script = ''
         # claude-code does not expose a config-loading probe that works in a
         # sandbox without auth/network. This only verifies the wrapper's binary
@@ -252,9 +270,9 @@ let
         fi
 
         # The launcher's live root is CLAUDE_SOURCES_ROOT: claude runs from a
-        # copy of the bundled config, refuses the same copy once the allowlist
-        # it points the git shim at is gone, and isn't redirected by
-        # PERMEANCE_ROOT, the root of the tree a shell around it runs from.
+        # copy of the bundled config, refuses the same copy once the
+        # settings.json that registers its hooks is gone, and isn't redirected
+        # by PERMEANCE_ROOT, the root of the tree a shell around it runs from.
         cp -rL ${config} "$TMPDIR/live"
         chmod -R u+w "$TMPDIR/live"
         if CLAUDE_SOURCES_ROOT=$TMPDIR/live ${self}/bin/claude --version > /dev/null 2>&1; then
@@ -262,11 +280,11 @@ let
         else
           fail "claude doesn't run from the live tree CLAUDE_SOURCES_ROOT names"
         fi
-        rm "$TMPDIR/live/.claude/git-allowlist.toml"
+        mv "$TMPDIR/live/.claude/settings.json" "$TMPDIR/settings.json"
         if CLAUDE_SOURCES_ROOT=$TMPDIR/live ${self}/bin/claude --version > /dev/null 2>&1; then
-          fail "claude ignores CLAUDE_SOURCES_ROOT, or starts from a tree without its git allowlist"
+          fail "claude ignores CLAUDE_SOURCES_ROOT, or starts from a tree without its settings.json"
         else
-          ok "claude refuses a live tree without its git allowlist"
+          ok "claude refuses a live tree without its settings.json"
         fi
         if PERMEANCE_ROOT=$TMPDIR/live ${self}/bin/claude --version > /dev/null 2>&1; then
           ok "claude leaves PERMEANCE_ROOT, another tree's root, alone"
@@ -383,21 +401,20 @@ let
           fail "git-allowlist-hook lets git commands through when it can't run"
         fi
 
-        # The git hook and shim (packages/git), with the allowlist this
+        # The git hook and shim (packages/git), built with the allowlist this
         # repository bundles. git-allowlist.toml only adds whole subcommands,
         # and only the binaries hold the rules that keep tag, branch, config
-        # and remote read-only, so an entry they don't restrict lets every form
-        # through: a "tag" entry did, next to binaries from before the tag rule.
-        # Each command is checked at both: the hook on the Bash command Claude
-        # would run, the shim on the git it would exec.
-        allowlist=${self}/.claude/git-allowlist.toml
+        # and remote read-only, so an entry they don't restrict would let every
+        # form through, as a "tag" entry once did. Each command is checked at
+        # both: the hook on the Bash command Claude would run, the shim on the
+        # git it would exec.
         gitRepo=$(mktemp -d)
         ${pkgs.git}/bin/git -C "$gitRepo" init -q
         # hookSays <git arguments>: allow, deny, or error when the hook fails.
         hookSays() {
           local out
           out=$(${pkgs.jq}/bin/jq -n --arg c "git $*" '{tool_name: "Bash", tool_input: {command: $c}}' \
-            | CLAUDE_GIT_ALLOWLIST_CONFIG=$allowlist ${gitAllowlistHook}/bin/git-allowlist-hook) || {
+            | ${gitAllowlistHook}/bin/git-allowlist-hook) || {
             echo error
             return
           }
@@ -412,14 +429,16 @@ let
         # shimSays <git arguments>: deny when the shim refuses, else allow.
         shimSays() {
           local err
-          err=$(cd "$gitRepo" && CLAUDE_GIT_ALLOWLIST_CONFIG=$allowlist ${gitShim}/bin/git "$@" 2>&1 > /dev/null) || true
+          err=$(cd "$gitRepo" && ${gitShim}/bin/git "$@" 2>&1 > /dev/null) || true
           if grep -q '^git-shim: denied' <<< "$err"; then
             echo deny
           else
             echo allow
           fi
         }
-        for read in "status" "tag -l" "branch -a" "config --get user.name" "remote -v"; do
+        # A default that only reads, and stash, which only the bundled list adds.
+        for read in "status" "tag -l" "branch -a" "config --get user.name" "remote -v" \
+          "rev-list --all" "stash list"; do
           read -ra gitArgs <<< "$read"
           verdict="$(hookSays "''${gitArgs[@]}") $(shimSays "''${gitArgs[@]}")"
           if [ "$verdict" = "allow allow" ]; then
@@ -438,6 +457,32 @@ let
             fail "the git hook and shim should refuse git $write (hook, shim: $verdict)"
           fi
         done
+
+        # The list is compiled in: neither binary reads one at run time, so
+        # the environment of whatever runs git can't widen it, as the variable
+        # that once named a list could.
+        printf 'allow = ["commit", "push"]\n' > "$TMPDIR/wider.toml"
+        export CLAUDE_GIT_ALLOWLIST_CONFIG=$TMPDIR/wider.toml
+        verdict="$(hookSays commit -m x) $(shimSays commit -m x)"
+        unset CLAUDE_GIT_ALLOWLIST_CONFIG
+        if [ "$verdict" = "deny deny" ]; then
+          ok "the git hook and shim ignore a list the environment names"
+        else
+          fail "the environment widens the git allowlist (hook, shim: $verdict)"
+        fi
+
+        # git-allowlist-hook --list, which rules/git.md points Claude at, lists
+        # the defaults and the bundled extras, and nothing the list leaves out.
+        listed=$(${gitAllowlistHook}/bin/git-allowlist-hook --list)
+        missing=""
+        for sub in status tag ${pkgs.lib.escapeShellArgs gitAllowlist}; do
+          grep -qx -- "$sub" <<< "$listed" || missing="$missing $sub"
+        done
+        if [ -z "$missing" ] && ! grep -qx -e commit -e push <<< "$listed"; then
+          ok "git-allowlist-hook --list lists the defaults and the bundled extras"
+        else
+          fail "git-allowlist-hook --list is missing$missing, or lists commit or push: $listed"
+        fi
 
         # The Explore agent replaces the built-in, whose shell runs whatever the
         # permission mode lets through. claude gets it with --agents from the
@@ -533,8 +578,7 @@ let
         fmt=$(mktemp -d)
         fmtEdit() {
           ${pkgs.jq}/bin/jq -n --arg f "$2" '{tool_name: "Edit", tool_input: {file_path: $f}}' \
-            | (cd "$1" && CLAUDE_PROJECT_DIR="$1" PATH="$claudePath:$PATH" \
-              CLAUDE_GIT_ALLOWLIST_CONFIG=${self}/.claude/git-allowlist.toml claude-format) \
+            | (cd "$1" && CLAUDE_PROJECT_DIR="$1" PATH="$claudePath:$PATH" claude-format) \
               2> "$fmt/stderr"
         }
         fmtRepo() {
