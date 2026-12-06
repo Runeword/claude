@@ -1,6 +1,10 @@
 { pkgs, rootPath }:
 
 {
+  # The path of a source under rootPath, for what the build itself reads rather
+  # than bundles: the git allowlist, which wrapper.nix compiles into the guard.
+  source = path: rootPath + "/${path}";
+
   # Build a derivation containing the listed entries as symlinks under their
   # target paths. Each entry is either:
   #   - a string "X" - shorthand for { source = "X"; target = "X"; }. The
