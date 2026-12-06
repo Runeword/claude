@@ -48,8 +48,9 @@
 // heredoc bodies, script files (`bash script.sh`), deeper wrapper/shell
 // nestings, and dynamic strings whose value is not statically known.
 //
-// The allowlist's runtime extension, the TOML file named by
-// CLAUDE_GIT_ALLOWLIST_CONFIG, is described in package policy.
+// The subcommands it allows on top of the defaults are compiled in, the same
+// list as the shim's (main.extras below); package policy describes them.
+// `git-allowlist-hook --list` prints every subcommand it allows.
 package main
 
 import (
@@ -112,7 +113,17 @@ type hookSpecificOutput struct {
 	PermissionDecisionReason string `json:"permissionDecisionReason"`
 }
 
+// extras are the subcommands this build allows on top of the defaults,
+// comma-separated. Set at build time via `-ldflags "-X main.extras=add,fetch"`.
+var extras string
+
 func main() {
+	// A list the policy refuses makes every git call a deny, which decide
+	// reports; --list reports the refusal itself.
+	_ = policy.SetExtras(policy.ParseExtras(extras))
+	if len(os.Args) > 1 {
+		os.Exit(runArgs(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	out := decide(os.Stdin)
 	if out == nil {
 		return
@@ -121,6 +132,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, "git-allowlist:", err)
 		os.Exit(2)
 	}
+}
+
+// runArgs runs the hook's one command-line form, --list: it writes every
+// subcommand allowed, one per line, and returns 0, or 1 when the list built in
+// is invalid. Claude Code runs the hook with no arguments; anything else is a
+// usage error, 2, which blocks the call it vets.
+func runArgs(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 || args[0] != "--list" {
+		_, _ = fmt.Fprintln(stderr, "usage: git-allowlist-hook [--list]")
+		return 2
+	}
+	subs, err := policy.Allowed()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "git-allowlist: the allowlist built into this binary is invalid: %v\n", err)
+		return 1
+	}
+	if _, err := io.WriteString(stdout, strings.Join(subs, "\n")+"\n"); err != nil {
+		_, _ = fmt.Fprintln(stderr, "git-allowlist:", err)
+		return 1
+	}
+	return 0
 }
 
 // decide returns nil to allow the tool call, or a deny payload to block it.
