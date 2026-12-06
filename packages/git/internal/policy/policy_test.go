@@ -1,6 +1,9 @@
 package policy
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestConfigIsWrite(t *testing.T) {
 	tests := []struct {
@@ -222,7 +225,7 @@ func TestBranchIsWrite(t *testing.T) {
 // forms can only be ruled out on arguments whose value is known, so one the
 // hook cannot resolve (`git config "$X"`) is a deny there, and only there.
 func TestCheckSubcommandUnknownArg(t *testing.T) {
-	t.Setenv(EnvConfigPath, "")
+	withExtras(t)
 	unknown := []Arg{{Known: false}}
 	tests := []struct {
 		sub     string
@@ -240,5 +243,100 @@ func TestCheckSubcommandUnknownArg(t *testing.T) {
 				t.Errorf("CheckSubcommand(%q, unknown arg) = %v, want error: %v", tt.sub, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// withExtras sets the extras to list for the rest of the test.
+func withExtras(t *testing.T, list ...string) {
+	t.Helper()
+	if err := SetExtras(list); err != nil {
+		t.Fatalf("SetExtras(%q): %v", list, err)
+	}
+	t.Cleanup(func() { _ = SetExtras(nil) })
+}
+
+// TestSetExtras: a list SetExtras refuses makes every check deny, a default's
+// included, so a list the guard doesn't understand never widens it.
+func TestSetExtras(t *testing.T) {
+	t.Cleanup(func() { _ = SetExtras(nil) })
+	tests := []struct {
+		name    string
+		list    []string
+		wantErr bool
+	}{
+		{"none", nil, false},
+		{"write subcommands", []string{"add", "fetch", "stash"}, false},
+		{"dashes and digits", []string{"merge-tree", "p4"}, false},
+		{"empty entry", []string{"add", ""}, true},
+		{"flag", []string{"-c"}, true},
+		{"uppercase", []string{"Push"}, true},
+		{"flag after a name", []string{"push --force"}, true},
+		{"path", []string{"../git"}, true},
+		{"a default", []string{"status"}, true},
+		{"a read-only default", []string{"tag"}, true},
+		{"listed twice", []string{"add", "add"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := SetExtras(tt.list)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("SetExtras(%q) = %v, want error: %v", tt.list, err, tt.wantErr)
+			}
+			// A default stays allowed exactly when the list was accepted.
+			if got := CheckSubcommand("status", nil); (got != nil) != tt.wantErr {
+				t.Errorf("after SetExtras(%q), CheckSubcommand(status) = %v, want deny: %v", tt.list, got, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestExtrasAllowed: an extra is allowed on top of the defaults, nothing else
+// is, and Allowed lists both, sorted, until SetExtras refuses a list.
+func TestExtrasAllowed(t *testing.T) {
+	withExtras(t, "stash", "add")
+	for _, sub := range []string{"add", "stash", "status"} {
+		if err := CheckSubcommand(sub, nil); err != nil {
+			t.Errorf("CheckSubcommand(%q) = %v, want allow", sub, err)
+		}
+	}
+	if err := CheckSubcommand("push", nil); err == nil {
+		t.Error("CheckSubcommand(push) allowed a subcommand the extras don't list")
+	}
+	got, err := Allowed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"add", "stash", "status"} {
+		if !slices.Contains(got, sub) {
+			t.Errorf("Allowed() = %q, missing %q", got, sub)
+		}
+	}
+	if slices.Contains(got, "push") || !slices.IsSorted(got) {
+		t.Errorf("Allowed() = %q, want the defaults, add and stash, sorted", got)
+	}
+	if err := SetExtras([]string{"status"}); err == nil {
+		t.Fatal("SetExtras accepted a default")
+	}
+	if _, err := Allowed(); err == nil {
+		t.Error("Allowed() listed subcommands after SetExtras refused its list")
+	}
+}
+
+// TestParseExtras: an empty build value is no extras; an empty entry stays
+// in, for SetExtras to refuse.
+func TestParseExtras(t *testing.T) {
+	tests := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"add", []string{"add"}},
+		{"add,fetch", []string{"add", "fetch"}},
+		{"add,,fetch", []string{"add", "", "fetch"}},
+	}
+	for _, tt := range tests {
+		if got := ParseExtras(tt.in); !slices.Equal(got, tt.want) {
+			t.Errorf("ParseExtras(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
