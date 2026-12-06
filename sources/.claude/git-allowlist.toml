@@ -1,32 +1,24 @@
-# Extends the git-allowlist-hook AND the git-shim with additional subcommands.
-# Both layers always permit a built-in read-only set (status, diff, log, show,
-# branch, rev-parse, config, remote, tag, ls-files, blame) plus anything listed
-# here, and deny every other subcommand.
+# The git subcommands Claude may run on top of the guard's defaults, which only
+# read (`git-allowlist-hook --list` prints both). wrapper.nix reads this file at
+# build time and compiles it into git-shim and git-allowlist-hook
+# (packages/git), so nothing at run time can widen it, and a change takes a
+# rebuild. allow is its only key: the build fails on any other, on an entry that
+# isn't one of git's subcommands, and on one the defaults already allow.
 #
-# Enforced on top of the subcommand check (both layers):
-#   - `-c`, `--config-env`, `--exec-path` are rejected — they inject arbitrary
+# Always enforced, whatever this file lists (packages/git/internal/policy):
+#   - `-c`, `--config-env` and `--exec-path` are rejected: they inject arbitrary
 #     execution, e.g. `git -c core.fsmonitor=<cmd> status`.
 #   - exec-capable git env vars (GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_PAGER,
-#     GIT_CONFIG_*, …) are stripped by the shim / denied by the hook.
-#   - `git config` and `git remote` are read-only, listed here or not; their
-#     write forms are denied (config set/unset/…, remote
-#     add/set-url/remove/rename/prune/update/…).
-#   - `git branch` and `git tag` are read-only too. Both list: no arguments,
-#     or -l/--list, --contains, --no-contains, --merged, --no-merged or
-#     --points-at, past which every name is a pattern. branch also shows the
-#     current branch (--show-current), and tag verifies (-v). Every other form
-#     is denied: a name without -l, which creates the branch or tag; branch
-#     -d, -D, -m, -c, -f, -u, --track; tag -d, -a, -s, -f, -m; and any option
-#     not known to only read. Keep tag out of the list below: a shim or hook
-#     from before this rule would read an entry as every form of `git tag`.
-#   - subcommand flags that run a command are rejected even for an allowlisted
-#     subcommand: --upload-pack / --receive-pack / --exec (any subcommand, e.g.
+#     GIT_CONFIG_*, …) are stripped by the shim and denied by the hook.
+#   - `git config`, `git remote`, `git branch` and `git tag` only read.
+#   - flags that run a command are rejected even for a listed subcommand:
+#     --upload-pack / --receive-pack / --exec (any subcommand, e.g.
 #     `git fetch --upload-pack=<cmd>`), rebase -x / -i / --interactive, and
 #     grep -O / --open-files-in-pager.
 #
-# Mostly NOT enforced otherwise: other subcommand-specific flags are trusted.
-# Adding a subcommand here trusts the rest of its flags — allowing "push" also
-# allows "git push --force". Only add subcommands whose flags you will permit.
+# Other flags are trusted: listing a subcommand allows the rest of its flags, so
+# listing "push" would also allow "git push --force". Only list subcommands
+# whose flags you will permit.
 #
 # Deliberately NOT listed (destructive on the live tree the host shares, and the
 # subcommand-level allowlist can't separate their safe forms from their dangerous
@@ -36,21 +28,4 @@
 #   - worktree: `git worktree add` creates trees at paths the sandbox pins don't
 #     cover (see Runeword/terminal's CLAUDE.md).
 
-allow = [
-  "version",
-  "hash-object",
-  "rev-list",
-  "add",
-  "fetch",
-  "merge-base",
-  "merge-tree",
-  "ls-tree",
-  "stash",
-  "cat-file",
-  "rebase",
-  "check-ignore",
-  "init",
-  "path-id",
-  "grep",
-  "config",
-]
+allow = ["hash-object", "add", "fetch", "merge-tree", "stash", "rebase", "init"]
