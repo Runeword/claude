@@ -5,8 +5,8 @@
 // subcommand and the arguments after it to CheckSubcommand, so the rules, and
 // the reason each denial gives, are decided here once.
 //
-// A subcommand must be in a small read-only default set, or added by the
-// CLAUDE_GIT_ALLOWLIST_CONFIG TOML extension. On top of that, the avenues that
+// A subcommand must be in a small read-only default set, or among the extras
+// the binary's build compiled in (SetExtras). On top of that, the avenues that
 // turn an allowed subcommand into arbitrary code execution are closed:
 //
 //   - Global flags that inject config or relocate git's helper search path
@@ -28,41 +28,33 @@
 // allowlisting a subcommand trusts the rest of its flags (e.g. allowing `push`
 // allows `push --force`).
 //
-// # Runtime allowlist extension
+// # Extras
 //
-// The allowlist can be extended at runtime via a TOML file whose path is
-// supplied through the CLAUDE_GIT_ALLOWLIST_CONFIG environment variable
-// (Runeword/terminal's claude wrapper points it at
-// sources/.claude/git-allowlist.toml in its tree). Schema:
-//
-//	allow = ["push", "fetch"]
-//
-// Entries are merged with the built-in defaults. The file is read whenever a
-// subcommand outside the defaults is checked, so an addition needs no rebuild.
-// An unset variable or missing file means no extras; a parse error is logged
-// to stderr and also treated as no extras.
+// The subcommands allowed on top of the defaults are compiled into each
+// binary: its build passes them with -ldflags, and the binary hands them to
+// SetExtras before it checks anything. Nothing at run time can change them,
+// neither a file nor the environment of whatever runs git. SetExtras refuses
+// a list it doesn't understand, and every check then denies, so such a list
+// never widens what is allowed; the build runs the binaries on their list, so
+// it fails rather than ship one.
 package policy
 
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"slices"
 	"strings"
-
-	"github.com/BurntSushi/toml"
 )
 
-// EnvConfigPath is the environment variable naming the allowlist's TOML
-// extension.
-const EnvConfigPath = "CLAUDE_GIT_ALLOWLIST_CONFIG"
-
 var (
+	// The subcommands every build allows: those that only read. config,
+	// remote, branch and tag are restricted to their read forms
+	// (CheckSubcommand), and grep loses -O.
 	defaultAllowed = map[string]struct{}{
 		"status": {}, "diff": {}, "log": {}, "show": {}, "branch": {},
 		"rev-parse": {}, "config": {}, "remote": {}, "ls-files": {}, "blame": {},
-		"tag": {},
+		"tag": {}, "version": {}, "rev-list": {}, "merge-base": {}, "ls-tree": {},
+		"cat-file": {}, "check-ignore": {}, "grep": {}, "patch-id": {},
 	}
 	// Global flags that consume the next argument as their value but are safe
 	// (they relocate the repo/cwd, they do not execute anything). They are
@@ -264,6 +256,9 @@ func LiteralArg(s string) Arg {
 // arguments, so an unknown one makes a config, remote, branch or tag call a
 // deny.
 func CheckSubcommand(sub string, args []Arg) error {
+	if extrasErr != nil {
+		return fmt.Errorf("the allowlist built into this binary is invalid, so it allows nothing: %w", extrasErr)
+	}
 	if !allowed(sub) {
 		return fmt.Errorf("%q is not in the allowlist", "git "+sub)
 	}
@@ -462,34 +457,91 @@ func inSet(set map[string]struct{}, k string) bool {
 	return ok
 }
 
-// allowed reports whether sub is a default subcommand or one the TOML
-// extension adds.
-func allowed(sub string) bool {
-	if _, ok := defaultAllowed[sub]; ok {
-		return true
-	}
-	return slices.Contains(loadExtras(), sub)
-}
+// extras are the subcommands allowed on top of defaultAllowed, as the last
+// SetExtras call accepted them; extrasErr is why it refused its list instead,
+// which makes every check deny.
+var (
+	extras    map[string]struct{}
+	extrasErr error
+)
 
-type allowlistConfig struct {
-	Allow []string `toml:"allow"`
-}
-
-// loadExtras returns the user-supplied subcommand additions, or nil if the
-// env var is unset or the file is absent or unparseable. Parse errors are
-// logged to stderr so the user notices a broken config, but the defaults still
-// apply rather than every git invocation being denied.
-func loadExtras() []string {
-	path := os.Getenv(EnvConfigPath)
-	if path == "" {
+// ParseExtras splits the comma-separated list a build compiles in. An empty
+// string is no extras; an empty entry stays in, for SetExtras to refuse.
+func ParseExtras(s string) []string {
+	if s == "" {
 		return nil
 	}
-	var c allowlistConfig
-	if _, err := toml.DecodeFile(path, &c); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "git-allowlist: %s: %v\n", path, err)
+	return strings.Split(s, ",")
+}
+
+// SetExtras sets the subcommands allowed on top of the defaults: each binary
+// passes it the list its build compiled in, before it checks anything. Each
+// entry must be a subcommand name that the defaults don't already allow,
+// listed once. On a list it refuses, SetExtras returns why, and every check
+// denies until it accepts another: a list the guard doesn't understand never
+// widens what it allows.
+func SetExtras(list []string) error {
+	set := make(map[string]struct{}, len(list))
+	for _, sub := range list {
+		err := extraError(sub)
+		if err == nil && inSet(set, sub) {
+			err = fmt.Errorf("%q is listed twice", sub)
 		}
-		return nil
+		if err != nil {
+			extras, extrasErr = nil, err
+			return err
+		}
+		set[sub] = struct{}{}
 	}
-	return c.Allow
+	extras, extrasErr = set, nil
+	return nil
+}
+
+// extraError reports why sub can't be an extra, or nil when it can.
+func extraError(sub string) error {
+	if !isSubcommandName(sub) {
+		return fmt.Errorf("%q is not a git subcommand name", sub)
+	}
+	if inSet(defaultAllowed, sub) {
+		return fmt.Errorf("%q is allowed by default, so listing it adds nothing", sub)
+	}
+	return nil
+}
+
+// isSubcommandName reports whether s has the shape of a git subcommand: a
+// lowercase letter, then lowercase letters, digits and dashes. It keeps
+// flags, paths, spaces and empty entries out of the extras.
+func isSubcommandName(s string) bool {
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// Allowed returns every subcommand allowed, the defaults and the extras,
+// sorted, or the error SetExtras refused its list with.
+func Allowed() ([]string, error) {
+	if extrasErr != nil {
+		return nil, extrasErr
+	}
+	subs := make([]string, 0, len(defaultAllowed)+len(extras))
+	for sub := range defaultAllowed {
+		subs = append(subs, sub)
+	}
+	for sub := range extras {
+		subs = append(subs, sub)
+	}
+	slices.Sort(subs)
+	return subs, nil
+}
+
+// allowed reports whether sub is a default subcommand or an extra.
+func allowed(sub string) bool {
+	return inSet(defaultAllowed, sub) || inSet(extras, sub)
 }
