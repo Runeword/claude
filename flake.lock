@@ -23,10 +23,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1795460758,
-        "narHash": "sha256-rCi6+9LF+ndi7ujIQw+oG1Comnor/wfx8ljbW2ZmdPI=",
+        "lastModified": 1796064751,
+        "narHash": "sha256-dsWCZ241fuApJ1V/z0+Xw7HYt1S2EdV6AutT3AZ+e4E=",
         "ref": "main",
-        "rev": "ac850582d95ddfb548e29a6fc5e63f25fa7346c4",
+        "rev": "6833060d4a041c681f8adb8d075124f1207a0ab3",
         "shallow": true,
         "type": "git",
         "url": "ssh://git@github.com/Runeword/claude-sandbox"
