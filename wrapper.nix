@@ -17,8 +17,6 @@
   # The lefthook hooks of that repository, as its dev shell enables them (a
   # lefthook-hooks.nix): this one's by default, or a consumer's own.
   lefthookHooks,
-  # github:Runeword/claude-sandbox's packages for this system.
-  claudeSandbox,
 }:
 
 let
@@ -45,11 +43,16 @@ let
   exploreAgents = builtins.toJSON {
     Explore = import ./packages/explore-guard/agent.nix { guard = claudeExploreGuard; };
   };
-  gitAllowlistHook = claudeSandbox.git-allowlist-hook;
-  # Point the shim at the wrapped git so config (excludesFile, pager, includes,
-  # GIT_CONFIG_GLOBAL) applies whether git is invoked from claude or from the
-  # interactive shell. The allowlist check still runs first on the same argv.
-  gitShim = claudeSandbox.git-shim.override { realGit = "${git}/bin/git"; };
+  # The git guard: the shim and the PreToolUse hook (packages/git). The shim runs
+  # the wrapped git so config (excludesFile, pager, includes, GIT_CONFIG_GLOBAL)
+  # applies whether git is invoked from claude or from the interactive shell.
+  # The allowlist check still runs first on the same argv.
+  gitGuard = import ./packages/git {
+    inherit pkgs;
+    realGit = "${git}/bin/git";
+  };
+  gitAllowlistHook = gitGuard.git-allowlist-hook;
+  gitShim = gitGuard.git-shim;
   playwrightMcpPkg = import ./packages/playwright-mcp.nix { inherit pkgs; };
   # claude-format (sources/.claude/hooks/format.sh) runs the formatters a
   # repository's lefthook config defines, through lefthook. Here those are the
@@ -237,7 +240,7 @@ let
     };
     passthru.tests.smoke = permeance.tests.mkSmoke {
       name = "claude";
-      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted and turn auto-compact off, git-allowlist-hook blocks when it can't run, the locked git hook and shim, with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
+      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted and turn auto-compact off, git-allowlist-hook blocks when it can't run, the git hook and shim, with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
       script = ''
         # claude-code does not expose a config-loading probe that works in a
         # sandbox without auth/network. This only verifies the wrapper's binary
@@ -380,13 +383,13 @@ let
           fail "git-allowlist-hook lets git commands through when it can't run"
         fi
 
-        # The git hook and shim of the claude-sandbox this flake locks, with the
-        # allowlist this repository bundles. git-allowlist.toml only adds whole
-        # subcommands, and only the locked binaries hold the rules that keep
-        # tag, branch, config and remote read-only, so an entry they don't
-        # restrict lets every form through: a "tag" entry next to a lock from
-        # before the tag rule did. Each command is checked at both: the hook on
-        # the Bash command Claude would run, the shim on the git it would exec.
+        # The git hook and shim (packages/git), with the allowlist this
+        # repository bundles. git-allowlist.toml only adds whole subcommands,
+        # and only the binaries hold the rules that keep tag, branch, config
+        # and remote read-only, so an entry they don't restrict lets every form
+        # through: a "tag" entry did, next to binaries from before the tag rule.
+        # Each command is checked at both: the hook on the Bash command Claude
+        # would run, the shim on the git it would exec.
         allowlist=${self}/.claude/git-allowlist.toml
         gitRepo=$(mktemp -d)
         ${pkgs.git}/bin/git -C "$gitRepo" init -q
