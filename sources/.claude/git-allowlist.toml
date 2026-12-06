@@ -1,7 +1,7 @@
 # Extends the git-allowlist-hook AND the git-shim with additional subcommands.
 # Both layers always permit a built-in read-only set (status, diff, log, show,
-# branch, rev-parse, config, remote, worktree, symbolic-ref, ls-files, blame)
-# plus anything listed here, and deny every other subcommand.
+# branch, rev-parse, config, remote, tag, worktree, symbolic-ref, ls-files,
+# blame) plus anything listed here, and deny every other subcommand.
 #
 # Enforced on top of the subcommand check (both layers):
 #   - `-c`, `--config-env`, `--exec-path` are rejected — they inject arbitrary
@@ -14,12 +14,14 @@
 #     anything but `list`, symbolic-ref with a second ref, -d or -m). `git
 #     worktree add` would create trees at paths the sandbox pins don't cover
 #     (see Runeword/terminal's CLAUDE.md).
-#   - `git tag`, listed below, is read-only too: it lists (no arguments, or
-#     -l/--list, -n, --contains, --no-contains, --merged, --no-merged or
-#     --points-at, past which every name is a pattern; with --sort, --format,
-#     …) and verifies (-v). Every other form is denied: a tag name without -l,
-#     which creates the tag, -d, -a, -s, -f, -m, and any option not known to
-#     only list or verify.
+#   - `git branch` and `git tag` are read-only too. Both list: no arguments,
+#     or -l/--list, --contains, --no-contains, --merged, --no-merged or
+#     --points-at, past which every name is a pattern. branch also shows the
+#     current branch (--show-current), and tag verifies (-v). Every other form
+#     is denied: a name without -l, which creates the branch or tag; branch
+#     -d, -D, -m, -c, -f, -u, --track; tag -d, -a, -s, -f, -m; and any option
+#     not known to only read. Keep tag out of the list below: a shim or hook
+#     from before this rule would read an entry as every form of `git tag`.
 #   - subcommand flags that run a command are rejected even for an allowlisted
 #     subcommand: --upload-pack / --receive-pack / --exec (any subcommand, e.g.
 #     `git fetch --upload-pack=<cmd>`), rebase -x / -i / --interactive, and
@@ -52,5 +54,4 @@ allow = [
   "path-id",
   "grep",
   "config",
-  "tag",
 ]
