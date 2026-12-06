@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,23 +20,18 @@ func wantDecision(t *testing.T, args []string, wantErr bool) {
 	}
 }
 
-// withAllowlist points the allowlist's TOML extension at a file holding toml
-// for the rest of the test, or at nothing when toml is empty.
-func withAllowlist(t *testing.T, toml string) {
+// withExtras sets the subcommands allowed on top of the defaults to list for
+// the rest of the test, as main does with the list its build compiled in.
+func withExtras(t *testing.T, list ...string) {
 	t.Helper()
-	if toml == "" {
-		t.Setenv(policy.EnvConfigPath, "")
-		return
+	if err := policy.SetExtras(list); err != nil {
+		t.Fatalf("SetExtras(%q): %v", list, err)
 	}
-	path := filepath.Join(t.TempDir(), "git-allowlist.toml")
-	if err := os.WriteFile(path, []byte(toml), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(policy.EnvConfigPath, path)
+	t.Cleanup(func() { _ = policy.SetExtras(nil) })
 }
 
 func TestCheck(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		args    []string
@@ -112,7 +105,7 @@ func TestExecCapableFlags(t *testing.T) {
 	// Allowlist the transport/write subcommands whose exec-capable flags are the
 	// point of the test, so each case reaches the flag check rather than being
 	// denied earlier for an out-of-allowlist subcommand.
-	withAllowlist(t, `allow = ["fetch", "rebase", "grep", "push"]`)
+	withExtras(t, "fetch", "rebase", "push")
 
 	tests := []struct {
 		name    string
@@ -161,7 +154,7 @@ func TestExecCapableFlags(t *testing.T) {
 }
 
 func TestGitRemote(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		args    []string
@@ -185,7 +178,7 @@ func TestGitRemote(t *testing.T) {
 }
 
 func TestGitBranch(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		args    []string
@@ -220,7 +213,7 @@ func TestGitBranch(t *testing.T) {
 }
 
 func TestGitTag(t *testing.T) {
-	withAllowlist(t, "")
+	withExtras(t)
 	tests := []struct {
 		name    string
 		args    []string
@@ -326,34 +319,40 @@ func TestSanitizeEnv(t *testing.T) {
 	}
 }
 
-func TestAllowlistExtension(t *testing.T) {
+func TestExtras(t *testing.T) {
 	tests := []struct {
 		name    string
-		toml    string
+		extras  []string
 		args    []string
 		wantErr bool
 	}{
-		{"unset env denies push", "", []string{"push"}, true},
-		{"allow push", `allow = ["push"]`, []string{"push"}, false},
-		{"allow multiple", `allow = ["push", "fetch"]`, []string{"fetch"}, false},
-		{"empty list still denies", `allow = []`, []string{"push"}, true},
-		{"unknown still denied", `allow = ["push"]`, []string{"rebase", "main"}, true},
-		{"defaults still allowed", `allow = ["push"]`, []string{"status"}, false},
-		{"malformed toml falls back to defaults: push denied", `allow = [`, []string{"push"}, true},
-		{"malformed toml falls back to defaults: status allowed", `allow = [`, []string{"status"}, false},
-		// Even an allowlisted subcommand cannot smuggle a config-injection flag.
-		{"allowlisted push still rejects -c", `allow = ["push"]`, []string{"-c", "core.pager=!sh", "push"}, true},
-		// tag is a default, read-only whatever the TOML says.
-		{"malformed toml keeps tag reads", `allow = [`, []string{"tag", "-l"}, false},
-		{"listed tag still cannot create", `allow = ["tag"]`, []string{"tag", "v1.0"}, true},
-		// So is branch.
-		{"listed branch still cannot delete", `allow = ["branch"]`, []string{"branch", "-D", "topic"}, true},
+		{"no extras denies push", nil, []string{"push"}, true},
+		{"push extra allows push", []string{"push"}, []string{"push"}, false},
+		{"one of several extras", []string{"push", "fetch"}, []string{"fetch"}, false},
+		{"what no extra names is denied", []string{"push"}, []string{"commit", "-m", "x"}, true},
+		{"defaults still allowed", []string{"push"}, []string{"status"}, false},
+		// Even an extra cannot smuggle a config-injection flag.
+		{"push extra still rejects -c", []string{"push"}, []string{"-c", "core.pager=!sh", "push"}, true},
+		// tag and branch are defaults, read-only whatever the extras.
+		{"tag still lists", []string{"push"}, []string{"tag", "-l"}, false},
+		{"tag still cannot create", []string{"push"}, []string{"tag", "v1.0"}, true},
+		{"branch still cannot delete", []string{"push"}, []string{"branch", "-D", "topic"}, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			withAllowlist(t, tt.toml)
+			withExtras(t, tt.extras...)
 			wantDecision(t, tt.args, tt.wantErr)
 		})
 	}
+}
+
+// TestRefusedExtras: when the policy refuses the list a build compiled in,
+// the shim denies everything, a default included.
+func TestRefusedExtras(t *testing.T) {
+	t.Cleanup(func() { _ = policy.SetExtras(nil) })
+	if err := policy.SetExtras([]string{"tag"}); err == nil {
+		t.Fatal("SetExtras accepted a default")
+	}
+	wantDecision(t, []string{"status"}, true)
 }
