@@ -8,7 +8,8 @@
 //
 // The first non-flag positional argument is the subcommand. The allowlist and
 // the rules on top of it are package policy's (internal/policy), shared with
-// git-allowlist-hook: the subcommand must be allowed; global flags that inject
+// git-allowlist-hook, which builds with the same extras (main.extras below):
+// the subcommand must be allowed; global flags that inject
 // config (`-c`, `--config-env`, `--exec-path`) and subcommand-local flags that
 // run a command are rejected; `git config`, `git remote`, `git branch` and
 // `git tag` are read-only.
@@ -37,9 +38,17 @@ import (
 // `-ldflags "-X main.realGit=${pkgs.git}/bin/git"`.
 var realGit string
 
+// extras are the subcommands this build allows on top of the defaults,
+// comma-separated. Set at build time via `-ldflags "-X main.extras=add,fetch"`.
+var extras string
+
 func main() {
 	if realGit == "" {
 		fmt.Fprintln(os.Stderr, "git-shim: realGit not configured at build time")
+		os.Exit(128)
+	}
+	if err := policy.SetExtras(policy.ParseExtras(extras)); err != nil {
+		fmt.Fprintf(os.Stderr, "git-shim: denied: the allowlist built into this binary is invalid: %v\n", err)
 		os.Exit(128)
 	}
 	args := os.Args[1:]
