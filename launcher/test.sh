@@ -163,6 +163,12 @@ if [ "$os" = linux ]; then
   # the lock held, and the key in bwrap's environment only.
   OUT=$TMPDIR/sandboxed
   mkdir -p "$OUT"
+  # A repository: the git guard relies on claude-sandbox pinning its
+  # .git/hooks and .git/config read-only, under .git anchored first so that
+  # renaming .git can't carry the pins away. git runs both on the host at the
+  # user's next git command, and no write to them is a git subcommand the guard
+  # would see.
+  mkdir -p "$project/.git" && : >"$project/.git/config"
   if CLAUDE_CONFIG_DIR=$HOME/.claude-5 CLAUDE_PLUGINS=figma-mcp,memory-gate OUT=$OUT \
     @sandboxed@/bin/claude-launch --resume abc >"$OUT/argv" 2>"$OUT/err"; then
     awk '$0 == "--bind" || $0 == "--ro-bind" { op = $0; getline s; getline d; print op, s, d }' "$OUT/argv" >"$OUT/mounts"
@@ -175,9 +181,21 @@ if [ "$os" = linux ]; then
     else
       fail "claude-sandbox was not handed claude as it should be: $(tr '\n' ' ' <"$OUT/argv" | tail -c 600)"
     fi
+    # mountAt OP PATH: the line of the mount of PATH onto itself, empty if none.
+    mountAt() { grep -nxF -- "$1 $2 $2" "$OUT/mounts" | head -n 1 | cut -d: -f1; }
+    anchor=$(mountAt --bind "$PWD/.git")
+    hooks=$(mountAt --ro-bind "$PWD/.git/hooks")
+    config=$(mountAt --ro-bind "$PWD/.git/config")
+    if [ -n "$anchor" ] && [ -n "$hooks" ] && [ -n "$config" ] &&
+      [ "$anchor" -lt "$hooks" ] && [ "$anchor" -lt "$config" ]; then
+      ok "claude-sandbox pins the repository's .git/hooks and .git/config read-only, under .git anchored first"
+    else
+      fail "claude-sandbox leaves .git/hooks or .git/config writable, or pins them before anchoring .git: $(grep -F -- "$PWD/.git" "$OUT/mounts" | tr '\n' ';')"
+    fi
   else
     fail "the launch did not reach bwrap: $(cat "$OUT/err")"
   fi
+  rm -rf "$project/.git"
 fi
 
 # macOS: Seatbelt alone (the darwin overlay, failing closed), so no bypass
