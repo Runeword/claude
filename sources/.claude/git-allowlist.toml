@@ -1,19 +1,16 @@
 # Extends the git-allowlist-hook AND the git-shim with additional subcommands.
 # Both layers always permit a built-in read-only set (status, diff, log, show,
-# branch, rev-parse, config, remote, tag, worktree, symbolic-ref, ls-files,
-# blame) plus anything listed here, and deny every other subcommand.
+# branch, rev-parse, config, remote, tag, ls-files, blame) plus anything listed
+# here, and deny every other subcommand.
 #
 # Enforced on top of the subcommand check (both layers):
 #   - `-c`, `--config-env`, `--exec-path` are rejected — they inject arbitrary
 #     execution, e.g. `git -c core.fsmonitor=<cmd> status`.
 #   - exec-capable git env vars (GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND, GIT_PAGER,
 #     GIT_CONFIG_*, …) are stripped by the shim / denied by the hook.
-#   - `git config`, `git remote`, `git worktree` and `git symbolic-ref` are
-#     read-only, listed here or not; their write forms are denied (config
-#     set/unset/…, remote add/set-url/remove/rename/prune/update/…, worktree
-#     anything but `list`, symbolic-ref with a second ref, -d or -m). `git
-#     worktree add` would create trees at paths the sandbox pins don't cover
-#     (see Runeword/terminal's CLAUDE.md).
+#   - `git config` and `git remote` are read-only, listed here or not; their
+#     write forms are denied (config set/unset/…, remote
+#     add/set-url/remove/rename/prune/update/…).
 #   - `git branch` and `git tag` are read-only too. Both list: no arguments,
 #     or -l/--list, --contains, --no-contains, --merged, --no-merged or
 #     --points-at, past which every name is a pattern. branch also shows the
@@ -36,6 +33,8 @@
 # ones — do these from a plain terminal):
 #   - checkout: `git checkout -- .` discards uncommitted work; a branch switch
 #     rewrites the host's live working tree.
+#   - worktree: `git worktree add` creates trees at paths the sandbox pins don't
+#     cover (see Runeword/terminal's CLAUDE.md).
 
 allow = [
   "version",
