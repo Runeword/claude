@@ -196,8 +196,8 @@ func TestPicked(t *testing.T) {
 		savedSession{ID: idB, Config: one, Cwd: m.c, Title: "fine, saved twice"})
 	backupAt(t, dir, now.Add(-2*time.Hour))
 	rows, notes := restoreAll(t, m.h, dir, now)
-	wantRows := idB + "\t1\t" + m.b + "\tgh,jira\ta.example b.example\tnix-lsp,figma-mcp\twork\tfine\n" +
-		idD + "\t1\t" + m.c + "\t-\t-\t-\t-\tplain\n"
+	wantRows := idB + "\t1\t" + m.b + "\tgh,jira\ta.example b.example\tnix-lsp,figma-mcp\twork\tfine\t-\t-\n" +
+		idD + "\t1\t" + m.c + "\t-\t-\t-\t-\tplain\t-\t-\n"
 	if rows != wantRows {
 		t.Errorf("rows =\n%q\nwant\n%q", rows, wantRows)
 	}
@@ -233,7 +233,7 @@ func TestPickedFromSeveralBackups(t *testing.T) {
 	rows, notes := restoreAll(t, noClaude(t, home), dir, now, older, newer)
 	var got []string
 	for _, line := range lines(rows) {
-		if f := strings.Split(line, "\t"); len(f) == 8 {
+		if f := strings.Split(line, "\t"); len(f) == 10 {
 			got = append(got, f[0]+" "+f[6]+" "+f[7])
 		}
 	}
@@ -536,7 +536,7 @@ func TestRestoreDistrustsState(t *testing.T) {
 	if err := r.picked(&out, &notes, home, dir, now); err != nil {
 		t.Fatal(err)
 	}
-	if want := idA + "\t1\t" + home + "\t-\t-\t-\t-\thello\n"; out.String() != want {
+	if want := idA + "\t1\t" + home + "\t-\t-\t-\t-\thello\t-\t-\n"; out.String() != want {
 		t.Errorf("rows = %q, want %q", out.String(), want)
 	}
 	if want := "claude-sessions: left out backup \"../" + outside + "\": it is gone\n"; notes.String() != want {
@@ -624,7 +624,7 @@ func TestRestoreWalk(t *testing.T) {
 		{"FZF_SELECT_COUNT=2", []string{"key", "right", "1", "0", "1"}, "reload-sync(cat '" + state + "/sessions')"},
 		{"", []string{"load"}, "select-all+first"},
 		{"FZF_SELECT_COUNT=2", []string{"key", "enter", "0", "0", "1"}, "accept"},
-		{"", []string{"picked"}, idB + "\t1\t" + home + "\t-\t-\t-\t-\tb, as saved last\n" + idC + "\t1\t" + home + "\t-\t-\t-\t-\tc\n"},
+		{"", []string{"picked"}, idB + "\t1\t" + home + "\t-\t-\t-\t-\tb, as saved last\t-\t-\n" + idC + "\t1\t" + home + "\t-\t-\t-\t-\tc\t-\t-\n"},
 	}
 	for _, s := range steps {
 		if got := run(t, s.env, s.args...); got != s.want {
@@ -650,5 +650,41 @@ func TestRestoreWalk(t *testing.T) {
 		if err := c.Run(); err == nil {
 			t.Errorf("restore %s ran", strings.Join(args, " "))
 		}
+	}
+}
+
+// TestPickedStacks writes the stack each session's pane was in after its
+// title, as its backup and header pane, and "open" for the stack's open
+// pane: a stack's sessions come in their order in it, two backups' stacks
+// stay apart though one header names both, and a stack a row can't hold
+// leaves its session out.
+func TestPickedStacks(t *testing.T) {
+	home := t.TempDir()
+	one := filepath.Join(home, ".claude-1")
+	for _, id := range []string{idA, idB, idC, idD} {
+		conversation(t, one, home, id, "unused")
+	}
+	now := time.Date(2026, 10, 16, 22, 30, 0, 0, time.UTC)
+	dir := filepath.Join(home, "backups")
+	stacked := func(id, title string, place int, open bool) savedSession {
+		return savedSession{ID: id, Config: one, Cwd: home, Title: title, TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: place, TmuxStackOpen: open}
+	}
+	newer := backupAt(t, dir, now.Add(-time.Hour),
+		stacked(idA, "a", 1, false), stacked(idB, "b", 2, true),
+		savedSession{ID: idC, Config: one, Cwd: home, Title: "c", TmuxSession: "1", TmuxWindow: 3},
+		savedSession{ID: idE, Config: one, Cwd: home, Title: "e", TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%2\t0", TmuxStackPlace: 3})
+	older := backupAt(t, dir, now.Add(-2*time.Hour), stacked(idD, "d", 1, true))
+	rows, notes := restoreAll(t, noClaude(t, home), dir, now, older, newer)
+	var got []string
+	for _, line := range lines(rows) {
+		f := strings.Split(line, "\t")
+		got = append(got, strings.Join(f[6:], " "))
+	}
+	want := []string{"1 a " + newer + "/%20 -", "1 b " + newer + "/%20 open", "1 c - -", "1 d " + older + "/%20 open"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rows =\n%q\nwant\n%q", got, want)
+	}
+	if want := "claude-sessions: left out \"e\" (~): the backup can't say how to start it\n"; notes != want {
+		t.Errorf("notes = %q, want %q", notes, want)
 	}
 }
