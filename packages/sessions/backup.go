@@ -67,17 +67,24 @@ type backupFile struct {
 // (CLAUDE_CONFIG_DIR, $HOME/.claude-<n>), its directory, the credentials the
 // sandbox launcher handed it (gh, jira, firebase), the hosts its network
 // filter added (CLAUDE_SANDBOX_NET_ALLOW), its plugins by name, and the tmux
-// session and window its pane was in.
+// session and window its pane was in. A pane in a stack (the terminal's
+// tmux.conf, Stacked panes) has its stack's session and window, even folded
+// away into the stacks session, and the stack, by its header pane's id, the
+// pane's place in it from 1 and whether it was the stack's open pane, which
+// the restore builds the stack again from.
 type savedSession struct {
-	ID          string   `json:"id"`
-	Config      string   `json:"config"`
-	Cwd         string   `json:"cwd"`
-	Title       string   `json:"title"`
-	Connections []string `json:"connections,omitempty"`
-	NetAllow    string   `json:"netAllow,omitempty"`
-	Plugins     []string `json:"plugins,omitempty"`
-	TmuxSession string   `json:"tmuxSession,omitempty"`
-	TmuxWindow  int      `json:"tmuxWindow,omitempty"`
+	ID             string   `json:"id"`
+	Config         string   `json:"config"`
+	Cwd            string   `json:"cwd"`
+	Title          string   `json:"title"`
+	Connections    []string `json:"connections,omitempty"`
+	NetAllow       string   `json:"netAllow,omitempty"`
+	Plugins        []string `json:"plugins,omitempty"`
+	TmuxSession    string   `json:"tmuxSession,omitempty"`
+	TmuxWindow     int      `json:"tmuxWindow,omitempty"`
+	TmuxStack      string   `json:"tmuxStack,omitempty"`
+	TmuxStackPlace int      `json:"tmuxStackPlace,omitempty"`
+	TmuxStackOpen  bool     `json:"tmuxStackOpen,omitempty"`
 }
 
 // connections are the credentials a session can be handed: the name a row
@@ -114,12 +121,26 @@ func defaultHost() (host, error) {
 }
 
 // pane is a tmux pane: its session, its window's index, and the command it
-// was started with, as tmux quotes it.
+// was started with, as tmux quotes it. A pane in a stack has its stack's
+// session and window, where the stack's header is, and the stack, by the
+// header's pane id, its place in it from 1 and whether it is the stack's open
+// pane.
 type pane struct {
 	session string
 	window  int
 	start   string
+	stack   string
+	place   int
+	open    bool
 }
+
+// panesFormat is what tmuxPanes asks tmux of each pane: the PID of the
+// process it started, its window's index, its session, its id, its stack's
+// header (@stack_head, which the terminal's stack.sh sets on each pane of a
+// stack), and, on a header, its stack's panes in their order and its open
+// one (@stack_members, @stack_open); then the command the pane started,
+// last, which may hold a tab.
+const panesFormat = "#{pane_pid}\t#{window_index}\t#{session_name}\t#{pane_id}\t#{@stack_head}\t#{@stack_members}\t#{@stack_open}\t#{pane_start_command}"
 
 // tmuxPanes is every pane of the tmux server this runs under, by the PID of
 // the process the pane started; none outside tmux.
@@ -127,21 +148,49 @@ func tmuxPanes() map[int]pane {
 	if os.Getenv("TMUX") == "" {
 		return nil
 	}
-	out, err := exec.Command("tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{window_index}\t#{session_name}\t#{pane_start_command}").Output()
+	out, err := exec.Command("tmux", "list-panes", "-a", "-F", panesFormat).Output()
 	if err != nil {
 		return nil
 	}
-	panes := map[int]pane{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.SplitN(line, "\t", 4)
-		if len(f) != 4 {
+	return parsePanes(string(out))
+}
+
+// parsePanes reads tmux's list of panes, in panesFormat, by the PID of the
+// process each started. A folded pane waits in the stacks session, where no
+// one would see it again: it takes its header's session and window. A pane
+// whose header is gone, or isn't one that holds it, is in no stack.
+func parsePanes(out string) map[int]pane {
+	type listed struct {
+		pid                     int
+		p                       pane
+		id, head, members, open string
+	}
+	var all []listed
+	byID := map[string]listed{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.SplitN(line, "\t", 8)
+		if len(f) != 8 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(f[0])
 		window, err2 := strconv.Atoi(f[1])
-		if err1 == nil && err2 == nil {
-			panes[pid] = pane{session: f[2], window: window, start: f[3]}
+		if err1 != nil || err2 != nil {
+			continue
 		}
+		l := listed{pid: pid, p: pane{session: f[2], window: window, start: f[7]}, id: f[3], head: f[4], members: f[5], open: f[6]}
+		all = append(all, l)
+		byID[l.id] = l
+	}
+	panes := map[int]pane{}
+	for _, l := range all {
+		p := l.p
+		if h, ok := byID[l.head]; ok && l.head != "" {
+			if i := slices.Index(strings.Fields(h.members), l.id); i >= 0 {
+				p.session, p.window = h.p.session, h.p.window
+				p.stack, p.place, p.open = l.head, i+1, l.id == h.open
+			}
+		}
+		panes[l.pid] = p
 	}
 	return panes
 }
@@ -597,8 +646,9 @@ func connectionsOf(start string) []string {
 }
 
 // openSessions is the sessions open on this machine, in tmux's order of
-// sessions and windows, then by directory, and a note for each claude whose
-// session can't be saved.
+// sessions and windows, a stack's in their order in it after a window's
+// others, then by directory, and a note for each claude whose session can't
+// be saved.
 func (h host) openSessions() ([]savedSession, []string, error) {
 	ps, found, err := h.claudes()
 	if err != nil {
@@ -631,6 +681,10 @@ func (h host) openSessions() ([]savedSession, []string, error) {
 			return strings.Compare(a.TmuxSession, b.TmuxSession)
 		case a.TmuxWindow != b.TmuxWindow:
 			return a.TmuxWindow - b.TmuxWindow
+		case a.TmuxStack != b.TmuxStack:
+			return strings.Compare(a.TmuxStack, b.TmuxStack)
+		case a.TmuxStackPlace != b.TmuxStackPlace:
+			return a.TmuxStackPlace - b.TmuxStackPlace
 		}
 		return strings.Compare(a.Cwd, b.Cwd)
 	})
@@ -673,6 +727,9 @@ func (h host) describeOpen(ps map[int]procStat, panes map[int]pane, c claudeProc
 	if p, ok := paneOf(ps, panes, c.pid); ok {
 		if rowSafe(p.session) && p.session != none {
 			saved.TmuxSession, saved.TmuxWindow = p.session, p.window
+			if p.stack != "" && rowSafe(p.stack) {
+				saved.TmuxStack, saved.TmuxStackPlace, saved.TmuxStackOpen = p.stack, p.place, p.open
+			}
 		}
 		if c.connsFromPane {
 			saved.Connections = connectionsOf(p.start)
