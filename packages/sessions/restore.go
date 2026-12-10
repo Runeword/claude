@@ -264,7 +264,7 @@ func restoreBackupOf(home string, open map[string]bool, name string, b backupFil
 // with a field a row can't hold.
 func verdict(home string, open map[string]bool, s savedSession, now time.Time) (lead, why string) {
 	n, ok := instance(home, s.Config)
-	fields := s.Cwd + s.NetAllow + s.TmuxSession + s.Title + strings.Join(s.Connections, "") + strings.Join(s.Plugins, "")
+	fields := s.Cwd + s.NetAllow + s.TmuxSession + s.TmuxStack + s.Title + strings.Join(s.Connections, "") + strings.Join(s.Plugins, "")
 	if !ok || !uuidRE.MatchString(s.ID) || !rowSafe(fields) {
 		return "?", "the backup can't say how to start it"
 	}
@@ -524,8 +524,13 @@ func (r restorer) show(w *bytes.Buffer, n string, width int, now time.Time) erro
 // as the newest of them saved it. A row: the session's id, its profile's
 // number, its directory, its connections, its CLAUDE_SANDBOX_NET_ALLOW, its
 // plugins (the lists comma-separated) and its tmux session, each "-" when it
-// has none, then its title, a tab apart. It says on notes why it leaves out a
-// session of a whole backup, and a backup gone since start listed it.
+// has none, then its title, then the stack its pane was in, as
+// <backup>/<header pane>, and "open" for the stack's open pane, each "-" when
+// it has none, a tab apart. A stack's sessions come one after the other, in
+// their order in it, as the backup saved them; the stack comes after the
+// title, so that a shell that reads the title as the last field still reads
+// it whole. It says on notes why it leaves out a session of a whole backup,
+// and a backup gone since start listed it.
 func (r restorer) picked(out, notes io.Writer, home, dir string, now time.Time) error {
 	st, err := r.loadState()
 	if err != nil {
@@ -563,10 +568,17 @@ func (r restorer) picked(out, notes io.Writer, home, dir string, now time.Time) 
 			}
 			resumed[s.ID] = true
 			n, _ := instance(home, s.Config)
+			stack, open := none, none
+			if s.TmuxStack != "" {
+				stack = names[i] + "/" + s.TmuxStack
+				if s.TmuxStackOpen {
+					open = "open"
+				}
+			}
 			w.WriteString(strings.Join([]string{
 				s.ID, n, s.Cwd,
 				orNone(strings.Join(s.Connections, ",")), orNone(s.NetAllow), orNone(strings.Join(s.Plugins, ",")),
-				orNone(s.TmuxSession), s.Title,
+				orNone(s.TmuxSession), s.Title, stack, open,
 			}, "\t") + "\n")
 		}
 		if !some {
