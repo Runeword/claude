@@ -618,3 +618,88 @@ func TestRegistryFindsARealProcess(t *testing.T) {
 		}
 	}
 }
+
+// TestParsePanes reads tmux's list of panes: a pane in a stack takes its
+// header's session and window, folded away into the stacks session or open
+// under the header, and its place in the stack; a pane whose header is gone,
+// or doesn't hold it, is in no stack.
+func TestParsePanes(t *testing.T) {
+	out := strings.Join([]string{
+		// A pane alone, whose command holds a tab.
+		"10\t1\t1\t%1\t\t\t\tsh -c \"a\tb\"",
+		// A stack in window 2 of session work: its header, the open pane
+		// under it, and two panes folded away into the stacks session.
+		"20\t2\twork\t%20\t\t%22 %21 %23\t%21\tsh stack-header.sh",
+		"21\t2\twork\t%21\t%20\t\t\tclaude",
+		"22\t1\tstacks\t%22\t%20\t\t\tclaude",
+		"23\t2\tstacks\t%23\t%20\t\t\tclaude",
+		// Folded away, its header gone.
+		"30\t3\tstacks\t%30\t%99\t\t\tclaude",
+		// Naming a header that doesn't hold it.
+		"40\t3\twork\t%40\t%20\t\t\tclaude",
+		"garbage",
+		"",
+	}, "\n")
+	want := map[int]pane{
+		10: {session: "1", window: 1, start: "sh -c \"a\tb\""},
+		20: {session: "work", window: 2, start: "sh stack-header.sh"},
+		21: {session: "work", window: 2, start: "claude", stack: "%20", place: 2, open: true},
+		22: {session: "work", window: 2, start: "claude", stack: "%20", place: 1},
+		23: {session: "work", window: 2, start: "claude", stack: "%20", place: 3},
+		30: {session: "stacks", window: 3, start: "claude"},
+		40: {session: "work", window: 3, start: "claude"},
+	}
+	if got := parsePanes(out); !reflect.DeepEqual(got, want) {
+		t.Errorf("parsePanes =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestOpenSessionsInAStack saves the sessions of a stack's panes where the
+// stack is, after the other sessions of its window, in their order in the
+// stack, each with the stack and whether it is the open one. The claudes come
+// from the registry, as on macOS (registryMachine).
+func TestOpenSessionsInAStack(t *testing.T) {
+	home := t.TempDir()
+	one, work := filepath.Join(home, ".claude-1"), filepath.Join(home, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := "Sat Oct 17 09:00:00 2026"
+	var table []string
+	for i, id := range []string{idA, idB, idC, idD} {
+		pid := 101 + i
+		conversation(t, one, work, id, "session "+string(rune('a'+i)))
+		write(t, filepath.Join(one, "sessions", strconv.Itoa(pid)+".json"),
+			fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":%q,"kind":"interactive","procStart":%q,"status":"idle"}`, pid, id, work, start))
+		table = append(table, fmt.Sprintf("  %d     1 %s claude", pid, start))
+	}
+	h := host{
+		home: home,
+		ps:   func() ([]byte, error) { return []byte(strings.Join(table, "\n") + "\n"), nil },
+		panes: func() map[int]pane {
+			return map[int]pane{
+				101: {session: "1", window: 2, stack: "%20", place: 3},
+				102: {session: "1", window: 2, stack: "%20", place: 1, open: true},
+				103: {session: "1", window: 2},
+				104: {session: "1", window: 1},
+			}
+		},
+	}
+	sessions, notes, err := h.openSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range sessions {
+		got = append(got, fmt.Sprintf("%s: %s:%d %q %d %t", s.Title, s.TmuxSession, s.TmuxWindow, s.TmuxStack, s.TmuxStackPlace, s.TmuxStackOpen))
+	}
+	want := []string{
+		`session d: 1:1 "" 0 false`,
+		`session c: 1:2 "" 0 false`,
+		`session b: 1:2 "%20" 1 true`,
+		`session a: 1:2 "%20" 3 false`,
+	}
+	if !reflect.DeepEqual(got, want) || len(notes) > 0 {
+		t.Errorf("sessions =\n%q\nwant\n%q\nnotes %q", got, want, notes)
+	}
+}
