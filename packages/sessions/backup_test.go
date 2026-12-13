@@ -241,12 +241,12 @@ func TestOpenSessions(t *testing.T) {
 			if m.fullTable = full; full {
 				m.dropChildren()
 			}
-			sessions, notes, err := m.h.openSessions()
+			sessions, panes, notes, err := m.h.openSessions()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(sessions, m.want()) {
-				t.Errorf("sessions =\n%+v\nwant\n%+v", sessions, m.want())
+			if !reflect.DeepEqual(sessions, m.want()) || panes != nil {
+				t.Errorf("sessions =\n%+v\nwant\n%+v\nand panes %+v, want none: no stack", sessions, m.want(), panes)
 			}
 			if !reflect.DeepEqual(notes, m.wantNotes()) {
 				t.Errorf("notes =\n%q\nwant\n%q", notes, m.wantNotes())
@@ -261,9 +261,9 @@ func TestOpenSessions(t *testing.T) {
 func TestOpenSessionsAreThisUsers(t *testing.T) {
 	m := newMachine(t)
 	m.h.uid++
-	sessions, notes, err := m.h.openSessions()
-	if err != nil || len(sessions)+len(notes) != 0 || m.waits != 0 {
-		t.Errorf("another user's machine: sessions %v, notes %q, %d waits, %v", sessions, notes, m.waits, err)
+	sessions, panes, notes, err := m.h.openSessions()
+	if err != nil || len(sessions)+len(panes)+len(notes) != 0 || m.waits != 0 {
+		t.Errorf("another user's machine: sessions %v, panes %v, notes %q, %d waits, %v", sessions, panes, notes, m.waits, err)
 	}
 }
 
@@ -281,7 +281,7 @@ func TestSessionIDsStopsWhenAllAreFound(t *testing.T) {
 
 func TestNoProc(t *testing.T) {
 	h := host{proc: filepath.Join(t.TempDir(), "none")}
-	if _, _, err := h.openSessions(); err == nil || !strings.Contains(err.Error(), "finding the open sessions reads") {
+	if _, _, _, err := h.openSessions(); err == nil || !strings.Contains(err.Error(), "finding the open sessions reads") {
 		t.Errorf("openSessions without /proc: %v", err)
 	}
 }
@@ -497,7 +497,7 @@ func registryMachine(t *testing.T) (host, *machine) {
 
 func TestRegistryOpenSessions(t *testing.T) {
 	h, m := registryMachine(t)
-	sessions, notes, err := h.openSessions()
+	sessions, _, notes, err := h.openSessions()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func TestRegistryOpenSessions(t *testing.T) {
 
 func TestRegistryWithoutPS(t *testing.T) {
 	h := host{home: t.TempDir(), ps: func() ([]byte, error) { return nil, errors.New("no ps") }}
-	if _, _, err := h.openSessions(); err == nil || err.Error() != "finding the open sessions runs ps: no ps" {
+	if _, _, _, err := h.openSessions(); err == nil || err.Error() != "finding the open sessions runs ps: no ps" {
 		t.Errorf("openSessions without ps: %v", err)
 	}
 }
@@ -622,7 +622,9 @@ func TestRegistryFindsARealProcess(t *testing.T) {
 // TestParsePanes reads tmux's list of panes: a pane in a stack takes its
 // header's session and window, folded away into the stacks session or open
 // under the header, and its place in the stack; a pane whose header is gone,
-// or doesn't hold it, is in no stack.
+// or doesn't hold it, is in no stack. Each takes its directory from a list of
+// their own, whole though it holds a tab, but none when listed twice, as a
+// directory holding a newline can make it, or not listed.
 func TestParsePanes(t *testing.T) {
 	out := strings.Join([]string{
 		// A pane alone, whose command holds a tab.
@@ -640,24 +642,37 @@ func TestParsePanes(t *testing.T) {
 		"garbage",
 		"",
 	}, "\n")
+	dirs := strings.Join([]string{
+		"%1\t/w/a\tb",
+		"%20\t/w",
+		"%21\t/w/x",
+		"%22\t/w/y",
+		// Its directory holds a newline, then what passes for %23's line.
+		"%30\t/odd",
+		"%23\t/w/planted",
+		"%23\t/w/z",
+		"garbage",
+		"",
+	}, "\n")
 	want := map[int]pane{
-		10: {session: "1", window: 1, start: "sh -c \"a\tb\""},
-		20: {session: "work", window: 2, start: "sh stack-header.sh"},
-		21: {session: "work", window: 2, start: "claude", stack: "%20", place: 2, open: true},
-		22: {session: "work", window: 2, start: "claude", stack: "%20", place: 1},
+		10: {session: "1", window: 1, start: "sh -c \"a\tb\"", cwd: "/w/a\tb"},
+		20: {session: "work", window: 2, start: "sh stack-header.sh", cwd: "/w"},
+		21: {session: "work", window: 2, start: "claude", cwd: "/w/x", stack: "%20", place: 2, open: true},
+		22: {session: "work", window: 2, start: "claude", cwd: "/w/y", stack: "%20", place: 1},
 		23: {session: "work", window: 2, start: "claude", stack: "%20", place: 3},
-		30: {session: "stacks", window: 3, start: "claude"},
+		30: {session: "stacks", window: 3, start: "claude", cwd: "/odd"},
 		40: {session: "work", window: 3, start: "claude"},
 	}
-	if got := parsePanes(out); !reflect.DeepEqual(got, want) {
+	if got := parsePanes(out, dirs); !reflect.DeepEqual(got, want) {
 		t.Errorf("parsePanes =\n%+v\nwant\n%+v", got, want)
 	}
 }
 
 // TestOpenSessionsInAStack saves the sessions of a stack's panes where the
 // stack is, after the other sessions of its window, in their order in the
-// stack, each with the stack and whether it is the open one. The claudes come
-// from the registry, as on macOS (registryMachine).
+// stack, each with the stack and whether it is the open one, and the stack's
+// other pane, a shell between them; a stack that holds no session isn't
+// saved. The claudes come from the registry, as on macOS (registryMachine).
 func TestOpenSessionsInAStack(t *testing.T) {
 	home := t.TempDir()
 	one, work := filepath.Join(home, ".claude-1"), filepath.Join(home, "work")
@@ -682,12 +697,17 @@ func TestOpenSessionsInAStack(t *testing.T) {
 				102: {session: "1", window: 2, stack: "%20", place: 1, open: true},
 				103: {session: "1", window: 2},
 				104: {session: "1", window: 1},
+				201: {session: "1", window: 2, cwd: work, stack: "%20", place: 2},
+				202: {session: "1", window: 4, cwd: work, stack: "%40", place: 1, open: true},
 			}
 		},
 	}
-	sessions, notes, err := h.openSessions()
+	sessions, panes, notes, err := h.openSessions()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := []savedPane{{Cwd: work, TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 2}}; !reflect.DeepEqual(panes, want) {
+		t.Errorf("panes =\n%+v\nwant\n%+v", panes, want)
 	}
 	var got []string
 	for _, s := range sessions {
@@ -701,5 +721,70 @@ func TestOpenSessionsInAStack(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) || len(notes) > 0 {
 		t.Errorf("sessions =\n%q\nwant\n%q\nnotes %q", got, want, notes)
+	}
+}
+
+// TestStackPanes saves the panes of the stacks sessions were in, but the
+// sessions' own, in tmux's order: each with its stack's session and window,
+// its place and whether it was the open one, and its directory unless tmux
+// had none, a relative one or one a row can't hold. A stack that held no
+// session, and a pane in none, aren't saved.
+func TestStackPanes(t *testing.T) {
+	sessions := []savedSession{
+		{ID: idA, TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 1, TmuxStackOpen: true},
+		{ID: idB, TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 3},
+		{ID: idC, TmuxSession: "2", TmuxWindow: 1, TmuxStack: "%50", TmuxStackPlace: 2},
+		{ID: idD, TmuxSession: "2", TmuxWindow: 1},
+	}
+	panes := map[int]pane{
+		// The sessions' own panes.
+		11: {session: "1", window: 2, cwd: "/w/a", stack: "%20", place: 1, open: true},
+		13: {session: "1", window: 2, cwd: "/w/b", stack: "%20", place: 3},
+		22: {session: "2", window: 1, cwd: "/w/c", stack: "%50", place: 2},
+		// The others of those stacks.
+		12: {session: "1", window: 2, cwd: "/w/shell", stack: "%20", place: 2},
+		14: {session: "1", window: 2, cwd: "/w/x\x1by", stack: "%20", place: 4},
+		15: {session: "1", window: 2, cwd: "w/relative", stack: "%20", place: 5},
+		21: {session: "2", window: 1, stack: "%50", place: 1, open: true},
+		// A stack that held no session, and a pane in none.
+		31: {session: "3", window: 1, cwd: "/w/d", stack: "%60", place: 1, open: true},
+		32: {session: "2", window: 1, cwd: "/w/e"},
+	}
+	want := []savedPane{
+		{Cwd: "/w/shell", TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 2},
+		{TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 4},
+		{TmuxSession: "1", TmuxWindow: 2, TmuxStack: "%20", TmuxStackPlace: 5},
+		{TmuxSession: "2", TmuxWindow: 1, TmuxStack: "%50", TmuxStackPlace: 1, TmuxStackOpen: true},
+	}
+	if got := stackPanes(sessions, panes); !reflect.DeepEqual(got, want) {
+		t.Errorf("stackPanes =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestBackupSavesTheStacksOtherPanes backs up a session in a stack with a
+// shell opened under it: the backup saves the shell too, and says so.
+func TestBackupSavesTheStacksOtherPanes(t *testing.T) {
+	m := newMachine(t)
+	m.h.panes = func() map[int]pane {
+		return map[int]pane{
+			10: {session: "work", window: 3, stack: "%9", place: 1, open: true},
+			90: {session: "work", window: 3, cwd: m.c, stack: "%9", place: 2},
+		}
+	}
+	dir := filepath.Join(m.home, "backups")
+	now := time.Date(2026, 10, 16, 22, 30, 15, 0, time.UTC)
+	var out, notes bytes.Buffer
+	if err := backup(&out, &notes, m.h, dir, now); err != nil {
+		t.Fatal(err)
+	}
+	if want := "backed up 2 sessions, and 1 pane stacked with them, to ~/backups/20261016T223015Z.json\n"; !strings.HasPrefix(out.String(), want) {
+		t.Errorf("out =\n%s\nwant it to start\n%s", out.String(), want)
+	}
+	b := must(readBackup(m.home, filepath.Join(dir, backupName(now))))
+	if s := b.Sessions[0]; s.ID != idA || s.TmuxStack != "%9" || s.TmuxStackPlace != 1 || !s.TmuxStackOpen {
+		t.Errorf("session A saved as %+v, want it first in stack %%9, open", s)
+	}
+	if want := []savedPane{{Cwd: m.c, TmuxSession: "work", TmuxWindow: 3, TmuxStack: "%9", TmuxStackPlace: 2}}; !reflect.DeepEqual(b.Panes, want) {
+		t.Errorf("panes =\n%+v\nwant\n%+v", b.Panes, want)
 	}
 }
