@@ -137,7 +137,7 @@ func TestOpenSessionsReadTheLaunchFile(t *testing.T) {
 				pid: 12, ppid: 11, comm: ".claude-wrapped", tty: 34816, cwd: m.a, kids: []int{13},
 				args: argsOf(t, m.h.proc, 12), env: append(envOf(t, m.h.proc, 12), openVar+"="+path),
 			})
-			sessions, notes, err := m.h.openSessions()
+			sessions, _, notes, err := m.h.openSessions()
 			if err != nil {
 				t.Fatal(err)
 			}
