@@ -56,11 +56,13 @@ const (
 	none = "-"
 )
 
-// backupFile is a backup: when it was made and the sessions open then.
+// backupFile is a backup: when it was made, the sessions open then, and the
+// other panes of the stacks they were in.
 type backupFile struct {
 	Version  int            `json:"version"`
 	Time     time.Time      `json:"time"`
 	Sessions []savedSession `json:"sessions"`
+	Panes    []savedPane    `json:"panes,omitempty"`
 }
 
 // savedSession is an open session and how __claude started it: its profile
@@ -85,6 +87,22 @@ type savedSession struct {
 	TmuxStack      string   `json:"tmuxStack,omitempty"`
 	TmuxStackPlace int      `json:"tmuxStackPlace,omitempty"`
 	TmuxStackOpen  bool     `json:"tmuxStackOpen,omitempty"`
+}
+
+// savedPane is a pane of a stack a saved session was in that holds no saved
+// session itself: a shell M-h opened under a claude, an editor, a claude
+// whose session couldn't be saved. It has its stack's session and window, the
+// stack, its place in it and whether it was the open pane, as a session in a
+// stack has, and its directory as tmux saw it, none when tmux couldn't say or
+// a row can't hold it. The restore opens a shell there, in its place, so that
+// the stack comes back whole.
+type savedPane struct {
+	Cwd            string `json:"cwd,omitempty"`
+	TmuxSession    string `json:"tmuxSession,omitempty"`
+	TmuxWindow     int    `json:"tmuxWindow,omitempty"`
+	TmuxStack      string `json:"tmuxStack,omitempty"`
+	TmuxStackPlace int    `json:"tmuxStackPlace,omitempty"`
+	TmuxStackOpen  bool   `json:"tmuxStackOpen,omitempty"`
 }
 
 // connections are the credentials a session can be handed: the name a row
@@ -120,15 +138,16 @@ func defaultHost() (host, error) {
 	return h, err
 }
 
-// pane is a tmux pane: its session, its window's index, and the command it
-// was started with, as tmux quotes it. A pane in a stack has its stack's
-// session and window, where the stack's header is, and the stack, by the
-// header's pane id, its place in it from 1 and whether it is the stack's open
-// pane.
+// pane is a tmux pane: its session, its window's index, the command it was
+// started with, as tmux quotes it, and its directory, as tmux sees it (its
+// foreground process's). A pane in a stack has its stack's session and
+// window, where the stack's header is, and the stack, by the header's pane
+// id, its place in it from 1 and whether it is the stack's open pane.
 type pane struct {
 	session string
 	window  int
 	start   string
+	cwd     string
 	stack   string
 	place   int
 	open    bool
@@ -142,6 +161,11 @@ type pane struct {
 // last, which may hold a tab.
 const panesFormat = "#{pane_pid}\t#{window_index}\t#{session_name}\t#{pane_id}\t#{@stack_head}\t#{@stack_members}\t#{@stack_open}\t#{pane_start_command}"
 
+// dirsFormat is what tmuxPanes asks tmux of each pane in a list of its own:
+// its id, then its directory, which may hold a tab too, and so can't share a
+// line with the command.
+const dirsFormat = "#{pane_id}\t#{pane_current_path}"
+
 // tmuxPanes is every pane of the tmux server this runs under, by the PID of
 // the process the pane started; none outside tmux.
 func tmuxPanes() map[int]pane {
@@ -152,18 +176,33 @@ func tmuxPanes() map[int]pane {
 	if err != nil {
 		return nil
 	}
-	return parsePanes(string(out))
+	dirs, _ := exec.Command("tmux", "list-panes", "-a", "-F", dirsFormat).Output() // without it, no pane has one
+	return parsePanes(string(out), string(dirs))
 }
 
 // parsePanes reads tmux's list of panes, in panesFormat, by the PID of the
-// process each started. A folded pane waits in the stacks session, where no
-// one would see it again: it takes its header's session and window. A pane
-// whose header is gone, or isn't one that holds it, is in no stack.
-func parsePanes(out string) map[int]pane {
+// process each started, and the list of their directories, in dirsFormat. A
+// folded pane waits in the stacks session, where no one would see it again:
+// it takes its header's session and window. A pane whose header is gone, or
+// isn't one that holds it, is in no stack. A directory that holds a newline
+// splits its line, and what follows may then pass for another pane's line: a
+// pane listed twice has no directory.
+func parsePanes(out, dirs string) map[int]pane {
 	type listed struct {
 		pid                     int
 		p                       pane
 		id, head, members, open string
+	}
+	cwds, twice := map[string]string{}, map[string]bool{}
+	for _, line := range strings.Split(dirs, "\n") {
+		id, dir, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		if _, seen := cwds[id]; seen {
+			twice[id] = true
+		}
+		cwds[id] = dir
 	}
 	var all []listed
 	byID := map[string]listed{}
@@ -178,6 +217,9 @@ func parsePanes(out string) map[int]pane {
 			continue
 		}
 		l := listed{pid: pid, p: pane{session: f[2], window: window, start: f[7]}, id: f[3], head: f[4], members: f[5], open: f[6]}
+		if !twice[l.id] {
+			l.p.cwd = cwds[l.id]
+		}
 		all = append(all, l)
 		byID[l.id] = l
 	}
@@ -647,12 +689,12 @@ func connectionsOf(start string) []string {
 
 // openSessions is the sessions open on this machine, in tmux's order of
 // sessions and windows, a stack's in their order in it after a window's
-// others, then by directory, and a note for each claude whose session can't
-// be saved.
-func (h host) openSessions() ([]savedSession, []string, error) {
+// others, then by directory, the other panes of their stacks (stackPanes),
+// and a note for each claude whose session can't be saved.
+func (h host) openSessions() ([]savedSession, []savedPane, []string, error) {
 	ps, found, err := h.claudes()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var panes map[int]pane
 	if len(found) > 0 {
@@ -688,7 +730,48 @@ func (h host) openSessions() ([]savedSession, []string, error) {
 		}
 		return strings.Compare(a.Cwd, b.Cwd)
 	})
-	return sessions, notes, nil
+	return sessions, stackPanes(sessions, panes), notes, nil
+}
+
+// stackPanes is the panes of the stacks sessions were in that hold none of
+// them, in tmux's order of sessions and windows, a stack's in their order in
+// it: what the restore opens a shell in, each, so that a stack comes back
+// whole. The panes of a stack that held no saved session aren't, as nothing
+// restores that stack.
+func stackPanes(sessions []savedSession, panes map[int]pane) []savedPane {
+	taken := map[string]map[int]bool{} // the places sessions held, by stack
+	for _, s := range sessions {
+		if s.TmuxStack == "" {
+			continue
+		}
+		if taken[s.TmuxStack] == nil {
+			taken[s.TmuxStack] = map[int]bool{}
+		}
+		taken[s.TmuxStack][s.TmuxStackPlace] = true
+	}
+	var saved []savedPane
+	for _, p := range panes {
+		if places, ok := taken[p.stack]; !ok || places[p.place] {
+			continue
+		}
+		sp := savedPane{TmuxSession: p.session, TmuxWindow: p.window, TmuxStack: p.stack, TmuxStackPlace: p.place, TmuxStackOpen: p.open}
+		if filepath.IsAbs(p.cwd) && rowSafe(p.cwd) {
+			sp.Cwd = p.cwd
+		}
+		saved = append(saved, sp)
+	}
+	slices.SortFunc(saved, func(a, b savedPane) int {
+		switch {
+		case a.TmuxSession != b.TmuxSession:
+			return strings.Compare(a.TmuxSession, b.TmuxSession)
+		case a.TmuxWindow != b.TmuxWindow:
+			return a.TmuxWindow - b.TmuxWindow
+		case a.TmuxStack != b.TmuxStack:
+			return strings.Compare(a.TmuxStack, b.TmuxStack)
+		}
+		return a.TmuxStackPlace - b.TmuxStackPlace
+	})
+	return saved
 }
 
 // describeOpen is the saved form of the session claude c has open, or why it
@@ -816,12 +899,12 @@ func backups(dir string) ([]string, error) {
 	return names, nil
 }
 
-// backup saves the sessions open on this machine to a new file in dir, says
-// on out what it saved and on notes what it couldn't, and keeps the
-// maxBackups newest files. With no session open it writes nothing, so the
-// last backup stays the one restore offers.
+// backup saves the sessions open on this machine, and the other panes of
+// their stacks, to a new file in dir, says on out what it saved and on notes
+// what it couldn't, and keeps the maxBackups newest files. With no session
+// open it writes nothing, so the last backup stays the one restore offers.
 func backup(out, notes io.Writer, h host, dir string, now time.Time) error {
-	sessions, skipped, err := h.openSessions()
+	sessions, panes, skipped, err := h.openSessions()
 	if err != nil {
 		return err
 	}
@@ -832,7 +915,7 @@ func backup(out, notes io.Writer, h host, dir string, now time.Time) error {
 		_, err = fmt.Fprintln(out, "no session to back up: the last backup stays")
 		return err
 	}
-	data, err := json.MarshalIndent(backupFile{Version: 1, Time: now, Sessions: sessions}, "", "  ")
+	data, err := json.MarshalIndent(backupFile{Version: 1, Time: now, Sessions: sessions, Panes: panes}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -848,8 +931,16 @@ func backup(out, notes io.Writer, h host, dir string, now time.Time) error {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
+	saved := count(len(sessions), "session")
+	if len(panes) > 0 {
+		them := "them"
+		if len(sessions) == 1 {
+			them = "it"
+		}
+		saved += ", and " + count(len(panes), "pane") + " stacked with " + them + ","
+	}
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "backed up %s to %s\n", count(len(sessions), "session"), tilde(h.home, path))
+	fmt.Fprintf(&b, "backed up %s to %s\n", saved, tilde(h.home, path))
 	writeRows(&b, h.home, sessions, func(savedSession) string { return "  " })
 	_, err = b.WriteTo(out)
 	return err
