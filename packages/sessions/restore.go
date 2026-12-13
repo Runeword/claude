@@ -7,7 +7,8 @@ package main
 // drilled into one, those of its sessions that can be resumed.
 // start lists the backups into the picker's state directory, the bindings
 // call key and load, which print fzf actions, the preview calls show, and
-// picked prints the sessions the picker ended with, for the shell to resume.
+// picked prints the sessions the picker ended with, for the shell to resume,
+// and, asked to, the other panes of their stacks, for it to open shells in.
 //
 // A backup marked with Tab stands for all its sessions. A drill (Enter,
 // Right) opens a backup's sessions with those it stands for marked, and a
@@ -105,6 +106,10 @@ type restorer struct {
 	dir    string
 	getenv func(string) string
 }
+
+// panesVar, set to 1, has picked write the rows of the stacks' other panes
+// too: a shell that doesn't ask for them would take them for sessions.
+const panesVar = "CLAUDE_SESSIONS_PANES"
 
 func (r restorer) path(name string) string { return filepath.Join(r.dir, name) }
 
@@ -529,13 +534,16 @@ func (r restorer) show(w *bytes.Buffer, n string, width int, now time.Time) erro
 // it has none, a tab apart. A stack's sessions come one after the other, in
 // their order in it, as the backup saved them; the stack comes after the
 // title, so that a shell that reads the title as the last field still reads
-// it whole. It says on notes why it leaves out a session of a whole backup,
-// and a backup gone since start listed it.
+// it whole. With panesVar set to 1, the other panes the backup saved of a
+// stack come among its sessions, in their places, when any of its sessions
+// does (writePicked). It says on notes why it leaves out a session of a whole
+// backup, and a backup gone since start listed it.
 func (r restorer) picked(out, notes io.Writer, home, dir string, now time.Time) error {
 	st, err := r.loadState()
 	if err != nil {
 		return err
 	}
+	withPanes := r.getenv(panesVar) == "1"
 	names, err := backups(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -562,25 +570,19 @@ func (r restorer) picked(out, notes io.Writer, home, dir string, now time.Time) 
 		}
 		rb := restoreBackupOf(home, open, names[i], b, now)
 		picks, some := st.Picks[names[i]]
+		var resume []savedSession
 		for _, s := range rb.Sessions {
 			if resumed[s.ID] || some && !slices.Contains(picks, s.ID) {
 				continue
 			}
 			resumed[s.ID] = true
-			n, _ := instance(home, s.Config)
-			stack, open := none, none
-			if s.TmuxStack != "" {
-				stack = names[i] + "/" + s.TmuxStack
-				if s.TmuxStackOpen {
-					open = "open"
-				}
-			}
-			w.WriteString(strings.Join([]string{
-				s.ID, n, s.Cwd,
-				orNone(strings.Join(s.Connections, ",")), orNone(s.NetAllow), orNone(strings.Join(s.Plugins, ",")),
-				orNone(s.TmuxSession), s.Title, stack, open,
-			}, "\t") + "\n")
+			resume = append(resume, s)
 		}
+		var panes []savedPane
+		if withPanes {
+			panes = b.Panes
+		}
+		writePicked(&w, home, names[i], resume, panes)
 		if !some {
 			left = append(left, rb.Left...)
 		}
@@ -594,6 +596,77 @@ func (r restorer) picked(out, notes io.Writer, home, dir string, now time.Time) 
 	}
 	_, err = w.WriteTo(out)
 	return err
+}
+
+// writePicked writes the rows of sessions, of backup name, in their order,
+// but a stack's rows together where the first of its sessions comes, in
+// their order in it: its sessions, and the panes of it among panes, each in a
+// row of its own with "-" for the id, profile, connections, hosts, plugins
+// and title, its directory, "-" when it has none or it is gone, and its tmux
+// session, stack and "open" as a session's.
+func writePicked(w *bytes.Buffer, home, name string, sessions []savedSession, panes []savedPane) {
+	type member struct {
+		place int
+		row   string
+	}
+	done := map[string]bool{}
+	for _, s := range sessions {
+		if s.TmuxStack == "" {
+			w.WriteString(sessionRow(home, name, s))
+			continue
+		}
+		if done[s.TmuxStack] {
+			continue
+		}
+		done[s.TmuxStack] = true
+		var stack []member
+		for _, o := range sessions {
+			if o.TmuxStack == s.TmuxStack {
+				stack = append(stack, member{o.TmuxStackPlace, sessionRow(home, name, o)})
+			}
+		}
+		for _, p := range panes {
+			if p.TmuxStack == s.TmuxStack {
+				stack = append(stack, member{p.TmuxStackPlace, paneRow(name, p)})
+			}
+		}
+		slices.SortStableFunc(stack, func(a, b member) int { return a.place - b.place })
+		for _, m := range stack {
+			w.WriteString(m.row)
+		}
+	}
+}
+
+// sessionRow is the row of session s of backup name.
+func sessionRow(home, name string, s savedSession) string {
+	n, _ := instance(home, s.Config)
+	stack, open := none, none
+	if s.TmuxStack != "" {
+		stack = name + "/" + s.TmuxStack
+		if s.TmuxStackOpen {
+			open = "open"
+		}
+	}
+	return strings.Join([]string{
+		s.ID, n, s.Cwd,
+		orNone(strings.Join(s.Connections, ",")), orNone(s.NetAllow), orNone(strings.Join(s.Plugins, ",")),
+		orNone(s.TmuxSession), s.Title, stack, open,
+	}, "\t") + "\n"
+}
+
+// paneRow is the row of pane p, in a stack of backup name.
+func paneRow(name string, p savedPane) string {
+	dir, session, open := none, none, none
+	if filepath.IsAbs(p.Cwd) && rowSafe(p.Cwd) && isDir(p.Cwd) {
+		dir = p.Cwd
+	}
+	if rowSafe(p.TmuxSession) && p.TmuxSession != "" {
+		session = p.TmuxSession
+	}
+	if p.TmuxStackOpen {
+		open = "open"
+	}
+	return strings.Join([]string{none, none, dir, none, none, none, session, none, name + "/" + p.TmuxStack, open}, "\t") + "\n"
 }
 
 // indices reads fzf's {+n}, a word per row; an empty word is none.
