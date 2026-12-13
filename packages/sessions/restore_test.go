@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -36,7 +37,13 @@ func noClaude(t *testing.T, home string) host {
 // picked's rows and the notes of both.
 func restoreAll(t *testing.T, h host, dir string, now time.Time, names ...string) (rows, notes string) {
 	t.Helper()
-	r := restorer{dir: t.TempDir(), getenv: func(string) string { return "" }}
+	return restoreAllWith(t, nil, h, dir, now, names...)
+}
+
+// restoreAllWith is restoreAll in an environment of env alone.
+func restoreAllWith(t *testing.T, env map[string]string, h host, dir string, now time.Time, names ...string) (rows, notes string) {
+	t.Helper()
+	r := restorer{dir: t.TempDir(), getenv: func(k string) string { return env[k] }}
 	var out, said bytes.Buffer
 	if err := r.start(&said, h, dir, now); err != nil {
 		t.Fatal(err)
@@ -291,7 +298,7 @@ func TestPickedTakesTheDrillsPicks(t *testing.T) {
 	h := noClaude(t, home)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := restorer{dir: t.TempDir()}
+			r := restorer{dir: t.TempDir(), getenv: func(string) string { return "" }}
 			var out, notes bytes.Buffer
 			if err := r.start(&notes, h, dir, now); err != nil {
 				t.Fatal(err)
@@ -686,5 +693,83 @@ func TestPickedStacks(t *testing.T) {
 	}
 	if want := "claude-sessions: left out \"e\" (~): the backup can't say how to start it\n"; notes != want {
 		t.Errorf("notes = %q, want %q", notes, want)
+	}
+}
+
+// TestPickedStackPanes asks for the stacks' other panes: they come among the
+// sessions of their stack, in their places, each in a row with its directory,
+// "-" when the backup has none or it is gone, its tmux session, its stack and
+// "open" for the open one. A stack whose sessions all stay out brings none,
+// and two backups' stacks stay apart though one header names both. Unasked,
+// picked writes the sessions alone.
+func TestPickedStackPanes(t *testing.T) {
+	home := t.TempDir()
+	one, shell, gone := filepath.Join(home, ".claude-1"), filepath.Join(home, "shell"), filepath.Join(home, "gone")
+	if err := os.MkdirAll(shell, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{idA, idB, idC, idD} {
+		conversation(t, one, home, id, "unused")
+	}
+	now := time.Date(2026, 10, 16, 22, 30, 0, 0, time.UTC)
+	dir := filepath.Join(home, "backups")
+	stacked := func(id, title string, window int, stack string, place int, open bool) savedSession {
+		return savedSession{ID: id, Config: one, Cwd: home, Title: title, TmuxSession: "1", TmuxWindow: window, TmuxStack: stack, TmuxStackPlace: place, TmuxStackOpen: open}
+	}
+	other := func(cwd string, window int, stack string, place int, open bool) savedPane {
+		return savedPane{Cwd: cwd, TmuxSession: "1", TmuxWindow: window, TmuxStack: stack, TmuxStackPlace: place, TmuxStackOpen: open}
+	}
+	newer, older := backupName(now.Add(-time.Hour)), backupName(now.Add(-2*time.Hour))
+	write(t, filepath.Join(dir, newer), string(must(json.Marshal(backupFile{
+		Version: 1, Time: now.Add(-time.Hour),
+		Sessions: []savedSession{
+			stacked(idA, "a", 2, "%20", 2, false), stacked(idB, "b", 2, "%20", 4, false),
+			stacked(idC, "c", 3, "", 0, false), stacked(idE, "e, no conversation", 4, "%30", 1, true),
+		},
+		Panes: []savedPane{
+			other(shell, 2, "%20", 1, true), other(gone, 2, "%20", 3, false), other("", 2, "%20", 5, false),
+			other(shell, 4, "%30", 2, false),
+		},
+	}))))
+	write(t, filepath.Join(dir, older), string(must(json.Marshal(backupFile{
+		Version: 1, Time: now.Add(-2 * time.Hour),
+		Sessions: []savedSession{stacked(idD, "d", 2, "%20", 1, true)},
+		Panes:    []savedPane{other(shell, 2, "%20", 2, false)},
+	}))))
+	session := func(id, title, stack, open string) string {
+		return strings.Join([]string{id, "1", home, "-", "-", "-", "1", title, stack, open}, "\t")
+	}
+	shellIn := func(cwd, stack, open string) string {
+		return strings.Join([]string{"-", "-", cwd, "-", "-", "-", "1", "-", stack, open}, "\t")
+	}
+	tests := []struct {
+		env  map[string]string
+		want []string
+	}{
+		{
+			map[string]string{panesVar: "1"},
+			[]string{
+				shellIn(shell, newer+"/%20", "open"), session(idA, "a", newer+"/%20", "-"),
+				shellIn("-", newer+"/%20", "-"), session(idB, "b", newer+"/%20", "-"),
+				shellIn("-", newer+"/%20", "-"), session(idC, "c", "-", "-"),
+				session(idD, "d", older+"/%20", "open"), shellIn(shell, older+"/%20", "-"),
+			},
+		},
+		{
+			map[string]string{panesVar: "0"},
+			[]string{
+				session(idA, "a", newer+"/%20", "-"), session(idB, "b", newer+"/%20", "-"),
+				session(idC, "c", "-", "-"), session(idD, "d", older+"/%20", "open"),
+			},
+		},
+	}
+	for _, tt := range tests {
+		rows, notes := restoreAllWith(t, tt.env, noClaude(t, home), dir, now, older, newer)
+		if got := lines(rows); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%v: rows =\n%q\nwant\n%q", tt.env, got, tt.want)
+		}
+		if want := "claude-sessions: left out \"e, no conversation\" (~): its conversation is gone from profile 1\n"; notes != want {
+			t.Errorf("%v: notes = %q, want %q", tt.env, notes, want)
+		}
 	}
 }
