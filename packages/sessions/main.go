@@ -20,7 +20,9 @@
 //	                                   a step of __claude_sessions_restore's
 //	                                   picker, whose state is in <dir>:
 //	                                   start, key, load, show or picked
-//	                                   (restore.go)
+//	                                   (restore.go); CLAUDE_SESSIONS_PANES=1
+//	                                   has picked add the other panes of
+//	                                   the stacks
 //	claude-sessions mark               claude's SessionStart hook: write the
 //	                                   session's id into the file its launch
 //	                                   holds a lock on (open.go)
