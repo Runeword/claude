@@ -62,6 +62,7 @@
     "command": "claude-statusline",
     "refreshInterval": 2
   },
+  "tui": "default",
   "disableClaudeAiConnectors": true,
   "disableWorkflows": true,
   "disableArtifact": true,
