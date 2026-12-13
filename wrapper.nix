@@ -258,7 +258,7 @@ let
     };
     passthru.tests.smoke = permeance.tests.mkSmoke {
       name = "claude";
-      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted and turn auto-compact off, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
+      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted, turn auto-compact off and keep the classic renderer, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
       script = ''
         # claude-code does not expose a config-loading probe that works in a
         # sandbox without auth/network. This only verifies the wrapper's binary
@@ -539,6 +539,18 @@ let
           ok "settings.json turns auto-compact off"
         else
           fail "settings.json leaves auto-compact on"
+        fi
+
+        # The classic renderer: Claude writes the conversation to the
+        # terminal's main screen, where a tmux pane keeps it as history that
+        # copy mode scrolls. Left unset, Claude Code can pick its fullscreen
+        # renderer instead, on the alternate screen, where tmux keeps none:
+        # for a new profile when it can't ask Anthropic's feature flags, or as
+        # those flags decide.
+        if ${pkgs.jq}/bin/jq -e '.tui == "default"' "$settings" > /dev/null; then
+          ok "settings.json keeps the classic renderer, whose history tmux keeps"
+        else
+          fail "settings.json lets Claude pick the fullscreen renderer, whose history tmux doesn't keep"
         fi
 
         # Memory changes: the ask rule asks before each write by Claude's file
