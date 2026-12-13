@@ -1,0 +1,18 @@
+---
+description: Run /code-review on the whole repository, every tracked file, not just the diff
+argument-hint: "[medium|high|xhigh|max] [--fix] [--max-findings <n>|all]"
+disable-model-invocation: true
+---
+
+Run the code-review skill on the whole repository, with these arguments: $ARGUMENTS
+
+If an argument is anything but medium, high, xhigh, max, `--fix` or
+`--max-findings <n>|all`, say that /xr takes only those and stop.
+
+Call the Skill tool with skill `code-review` and args made of, in this order:
+
+1. the level given, or `high` if none is;
+2. this target, word for word: `. — the whole repository: every tracked file
+   (git ls-files :/), read in full as it is now, not a diff; there is no base
+   to compare against`;
+3. the other arguments.
