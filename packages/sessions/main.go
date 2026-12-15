@@ -22,7 +22,9 @@
 //	                                   start, key, load, show or picked
 //	                                   (restore.go); CLAUDE_SESSIONS_PANES=1
 //	                                   has picked add the other panes of
-//	                                   the stacks
+//	                                   the stacks; all <n> prints every
+//	                                   pane backup <n> saved, for
+//	                                   __claude_sessions_restore_all
 //	claude-sessions mark               claude's SessionStart hook: write the
 //	                                   session's id into the file its launch
 //	                                   holds a lock on (open.go)
@@ -100,7 +102,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: claude-sessions list | preview <id> | rm [-ask] <id>... | backup | restore start|key|load|show|picked <dir> [<arg>...] | mark")
+	fmt.Fprintln(os.Stderr, "usage: claude-sessions list | preview <id> | rm [-ask] <id>... | backup | restore start|key|load|show|picked|all <dir> [<arg>...] | mark")
 	os.Exit(2)
 }
 
@@ -170,6 +172,8 @@ func run(cmd string, args []string, cfg string, now time.Time) error {
 			err = r.show(&out, rest[0], width, now)
 		case step == "picked" && len(rest) == 0:
 			err = r.picked(&out, os.Stderr, h.home, backupDir(h.home), now)
+		case step == "all" && len(rest) == 1: // all {n}
+			err = r.all(&out, os.Stderr, h.home, backupDir(h.home), rest[0], now)
 		default:
 			usage()
 		}
