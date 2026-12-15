@@ -10,6 +10,11 @@ package main
 // picked prints the sessions the picker ended with, for the shell to resume,
 // and, asked to, the other panes of their stacks, for it to open shells in.
 //
+// __claude_sessions_restore_all's picker lists the same backups, through
+// start, and previews them through show, but ends at the one Enter is on,
+// with no marks: all prints every pane that backup saved, claude or not, for
+// the shell to open again (writeAll).
+//
 // A backup marked with Tab stands for all its sessions. A drill (Enter,
 // Right) opens a backup's sessions with those it stands for marked, and a
 // return (Left, Esc) records the marks as they are, the backup marked when
@@ -656,17 +661,129 @@ func sessionRow(home, name string, s savedSession) string {
 
 // paneRow is the row of pane p, in a stack of backup name.
 func paneRow(name string, p savedPane) string {
-	dir, session, open := none, none, none
-	if filepath.IsAbs(p.Cwd) && rowSafe(p.Cwd) && isDir(p.Cwd) {
-		dir = p.Cwd
+	return shellRow(name, p.Cwd, p.TmuxSession, p.TmuxStack, p.TmuxStackOpen)
+}
+
+// shellRow is the row of a pane of backup name for the shell to open a shell
+// in: "-" for the id, profile, connections, hosts, plugins and title, then
+// its directory cwd, "-" when it has none or it is gone, its tmux session,
+// its stack, as <backup>/<header pane>, and "open" for the stack's open pane,
+// each "-" when it has none or a row can't hold it.
+func shellRow(name, cwd, session, stack string, open bool) string {
+	f := []string{none, none, none, none, none, none, none, none, none, none}
+	if filepath.IsAbs(cwd) && rowSafe(cwd) && isDir(cwd) {
+		f[2] = cwd
 	}
-	if rowSafe(p.TmuxSession) && p.TmuxSession != "" {
-		session = p.TmuxSession
+	if rowSafe(session) && session != "" {
+		f[6] = session
 	}
-	if p.TmuxStackOpen {
-		open = "open"
+	if rowSafe(stack) && stack != "" {
+		f[8] = name + "/" + stack
+		if open {
+			f[9] = "open"
+		}
 	}
-	return strings.Join([]string{none, none, dir, none, none, none, session, none, name + "/" + p.TmuxStack, open}, "\t") + "\n"
+	return strings.Join(f, "\t") + "\n"
+}
+
+// all writes the rows of every pane backup n saved, n being its index in the
+// backups list ({n}), for __claude_sessions_restore_all to open again
+// (writeAll), as the backup's file in dir holds it: the name state.json
+// gives counts only if a backup in dir has it. It says on notes what it
+// leaves out, and which sessions a shell takes the place of.
+func (r restorer) all(out, notes io.Writer, home, dir, n string, now time.Time) error {
+	st, err := r.loadState()
+	if err != nil {
+		return err
+	}
+	i, err := strconv.Atoi(n)
+	if err != nil || i < 0 || i >= len(st.Backups) {
+		return fmt.Errorf("no backup %q listed", n)
+	}
+	name := st.Backups[i].Name
+	names, err := backups(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if !slices.Contains(names, name) {
+		return fmt.Errorf("backup %q is gone", name)
+	}
+	b, err := readBackup(home, filepath.Join(dir, name))
+	if err != nil {
+		return err
+	}
+	open := map[string]bool{}
+	for _, id := range st.Open {
+		open[id] = true
+	}
+	var w bytes.Buffer
+	writeAll(&w, notes, home, name, open, b, now)
+	_, err = w.WriteTo(out)
+	return err
+}
+
+// writeAll writes a row for every pane backup b, named name, saved, claude or
+// not, in its order, but a stack's rows together where the first of them
+// comes, in their order in the stack, as writePicked writes a stack's. A
+// session that can be resumed gets a session's row (sessionRow); every other
+// pane gets a shell's (shellRow): the other panes of its stacks, and each
+// session that can't be resumed, whose place the shell takes, in the
+// session's directory while that is there. A session open now (in open) is
+// left out, as picked leaves it out, and the rest of its stack comes back
+// without it: nothing says the pane it is open in now is the one b saved.
+// A session b holds twice counts once, as it first holds it. It says on
+// notes why it leaves out each session, and which ones a shell takes the
+// place of.
+func writeAll(w *bytes.Buffer, notes io.Writer, home, name string, open map[string]bool, b backupFile, now time.Time) {
+	type member struct {
+		stack string
+		place int
+		row   string
+	}
+	var members []member
+	seen := map[string]bool{}
+	for _, s := range b.Sessions {
+		if seen[s.ID] {
+			continue
+		}
+		seen[s.ID] = true
+		where := fmt.Sprintf("%q (%s)", s.Title, clean(tilde(home, s.Cwd)))
+		// Open before verdict's reasons: one open now is never started
+		// again, not even as a shell, whatever else the backup says of it.
+		switch _, why := verdict(home, open, s, now); {
+		case open[s.ID]:
+			_, _ = fmt.Fprintf(notes, "claude-sessions: left out %s: it is open\n", where)
+		case why != "":
+			_, _ = fmt.Fprintf(notes, "claude-sessions: a shell in place of %s: %s\n", where, why)
+			members = append(members, member{s.TmuxStack, s.TmuxStackPlace, shellRow(name, s.Cwd, s.TmuxSession, s.TmuxStack, s.TmuxStackOpen)})
+		default:
+			members = append(members, member{s.TmuxStack, s.TmuxStackPlace, sessionRow(home, name, s)})
+		}
+	}
+	for _, p := range b.Panes {
+		members = append(members, member{p.TmuxStack, p.TmuxStackPlace, paneRow(name, p)})
+	}
+	done := map[string]bool{}
+	for _, m := range members {
+		if m.stack == "" {
+			w.WriteString(m.row)
+			continue
+		}
+		if done[m.stack] {
+			continue
+		}
+		done[m.stack] = true
+		var stack []member
+		for _, o := range members {
+			if o.stack == m.stack {
+				stack = append(stack, o)
+			}
+		}
+		slices.SortStableFunc(stack, func(a, b member) int { return a.place - b.place })
+		for _, o := range stack {
+			w.WriteString(o.row)
+		}
+	}
 }
 
 // indices reads fzf's {+n}, a word per row; an empty word is none.
