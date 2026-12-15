@@ -73,6 +73,19 @@ let
   };
   gitAllowlistHook = gitGuard.git-allowlist-hook;
   gitShim = gitGuard.git-shim;
+  # rtk, which the PreToolUse hook (settings.json) runs most shell commands
+  # through. nixpkgs wraps it with its own git first on PATH, which every command
+  # it runs inherits: the git a test suite or a Makefile ran through it, and rtk
+  # git's, was that one, not the shim. Its binary is wrapped again with the shim
+  # in that git's place, by a compiled wrapper, where nixpkgs' starts a bash
+  # before every command.
+  rtk =
+    pkgs.runCommand "rtk-${pkgs.rtk.version}" { nativeBuildInputs = [ pkgs.makeBinaryWrapper ]; }
+      ''
+        makeBinaryWrapper ${pkgs.rtk}/bin/.rtk-wrapped $out/bin/rtk \
+          --inherit-argv0 \
+          --prefix PATH : ${gitShim}/bin
+      '';
   playwrightMcpPkg = import ./packages/playwright-mcp.nix { inherit pkgs; };
   # claude-format (sources/.claude/hooks/format.sh) runs the formatters a
   # repository's lefthook config defines, through lefthook. Here those are the
@@ -107,7 +120,7 @@ let
     pkgs.shfmt
     pkgs.go
     pkgs.taplo
-    pkgs.rtk
+    rtk
     pkgs.nil
     pkgs.typescript-language-server
     pkgs.gopls
@@ -258,7 +271,7 @@ let
     };
     passthru.tests.smoke = permeance.tests.mkSmoke {
       name = "claude";
-      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted, turn auto-compact off and keep the classic renderer, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
+      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted, turn auto-compact off and keep the classic renderer, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, rtk puts the shim first on the PATH of what it runs, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
       script = ''
         # claude-code does not expose a config-loading probe that works in a
         # sandbox without auth/network. This only verifies the wrapper's binary
@@ -482,6 +495,19 @@ let
           ok "git-allowlist-hook --list lists the defaults and the bundled extras"
         else
           fail "git-allowlist-hook --list is missing$missing, or lists commit or push: $listed"
+        fi
+
+        # rtk, which the PreToolUse hook runs most commands through (rtk go
+        # test, rtk make, …), puts the shim first on the PATH of what it runs,
+        # whatever git comes first on its own: nixpkgs' wrapper puts its own git
+        # there, so the git a test suite or a Makefile ran through rtk, and rtk
+        # git's, never met the allowlist.
+        firstGit=$(PATH="${pkgs.git}/bin:$claudePath" RTK_TELEMETRY_DISABLED=1 ${rtk}/bin/rtk run \
+          ${pkgs.bash}/bin/bash -c 'IFS=:; for d in $PATH; do [ -x "$d/git" ] && echo "$d/git" && break; done')
+        if [ "$firstGit" = "${gitShim}/bin/git" ]; then
+          ok "rtk puts the git shim first on the PATH of what it runs"
+        else
+          fail "what rtk runs finds $firstGit first on its PATH, not the git shim"
         fi
 
         # The Explore agent replaces the built-in, whose shell runs whatever the
