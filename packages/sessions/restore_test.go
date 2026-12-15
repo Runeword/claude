@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -577,7 +578,8 @@ func TestIndices(t *testing.T) {
 // marks its second session and Left goes back; Tab marks the older backup
 // too, Right drills into it, every session of it marked, and Enter accepts.
 // picked then resumes the session marked of the newest, then the older's but
-// the one both hold.
+// the one both hold. all, as __claude_sessions_restore_all ends at the older,
+// writes every pane of it.
 func TestRestoreWalk(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
 	self := must(os.Executable())
@@ -632,6 +634,7 @@ func TestRestoreWalk(t *testing.T) {
 		{"", []string{"load"}, "select-all+first"},
 		{"FZF_SELECT_COUNT=2", []string{"key", "enter", "0", "0", "1"}, "accept"},
 		{"", []string{"picked"}, idB + "\t1\t" + home + "\t-\t-\t-\t-\tb, as saved last\t-\t-\n" + idC + "\t1\t" + home + "\t-\t-\t-\t-\tc\t-\t-\n"},
+		{"", []string{"all", "1"}, idB + "\t1\t" + home + "\t-\t-\t-\told\tb, as saved before\t-\t-\n" + idC + "\t1\t" + home + "\t-\t-\t-\t-\tc\t-\t-\n"},
 	}
 	for _, s := range steps {
 		if got := run(t, s.env, s.args...); got != s.want {
@@ -652,7 +655,7 @@ func TestRestoreWalk(t *testing.T) {
 		t.Errorf("restore show 1, drilled into the older = %q, want session C's conversation", got)
 	}
 	// A step it doesn't know, or short of its arguments, is refused.
-	for _, args := range [][]string{{"nope"}, {"key", "enter"}, {"show"}} {
+	for _, args := range [][]string{{"nope"}, {"key", "enter"}, {"show"}, {"all"}} {
 		c := exec.Command(cmd, append([]string{"restore", args[0], state}, args[1:]...)...)
 		if err := c.Run(); err == nil {
 			t.Errorf("restore %s ran", strings.Join(args, " "))
@@ -772,4 +775,136 @@ func TestPickedStackPanes(t *testing.T) {
 			t.Errorf("%v: notes = %q, want %q", tt.env, notes, want)
 		}
 	}
+}
+
+// TestAll ends __claude_sessions_restore_all's picker at the newest backup:
+// all writes a row for every pane it saved, in its order, a stack's together
+// in their order in it. A session that can be resumed comes as a session; a
+// session that can't (its conversation or directory gone, or the backup
+// can't say how to start it) and every other pane come as a shell, in their
+// directory while it is there and in their stack while a row can hold it,
+// and so does a pane of a stack that holds no session. A session open now is
+// left out, the rest of its stack coming without it, and one the backup
+// holds twice counts once. It says why it leaves out each session, and which
+// ones a shell takes the place of.
+func TestAll(t *testing.T) {
+	home := t.TempDir()
+	one := filepath.Join(home, ".claude-1")
+	a, b := filepath.Join(home, "work", "a"), filepath.Join(home, "work", "b")
+	shell, gone := filepath.Join(home, "shell"), filepath.Join(home, "gone")
+	for _, d := range []string{a, b, shell} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const idI = "12121212-9999-4999-8999-121212121212"
+	for _, id := range []string{idA, idC, idD, idE, idF, idH, idI} {
+		conversation(t, one, home, id, "unused")
+	}
+	launchFile(t, one, "e", idE, true)
+	launchFile(t, one, "h", idH, true)
+	now := time.Date(2026, 10, 16, 22, 30, 0, 0, time.UTC)
+	dir := filepath.Join(home, "backups")
+	at := func(id, cwd, title, session string, window int, stack string, place int, open bool) savedSession {
+		return savedSession{ID: id, Config: one, Cwd: cwd, Title: title, TmuxSession: session, TmuxWindow: window, TmuxStack: stack, TmuxStackPlace: place, TmuxStackOpen: open}
+	}
+	other := func(cwd, session string, window int, stack string, place int, open bool) savedPane {
+		return savedPane{Cwd: cwd, TmuxSession: session, TmuxWindow: window, TmuxStack: stack, TmuxStackPlace: place, TmuxStackOpen: open}
+	}
+	notInstance := at(idG, a, "g, not an instance", "2", 2, "%40", 1, true)
+	notInstance.Config = filepath.Join(home, ".claude")
+	newest := backupName(now.Add(-time.Hour))
+	write(t, filepath.Join(dir, newest), string(must(json.Marshal(backupFile{
+		Version: 1, Time: now.Add(-time.Hour),
+		Sessions: []savedSession{
+			at(idA, a, "a", "1", 1, "", 0, false),
+			at(idB, b, "b, no conversation", "1", 2, "", 0, false),
+			at(idC, home, "c", "1", 3, "%20", 2, false),
+			at(idD, gone, "d, no directory", "1", 3, "%20", 3, false),
+			at(idE, home, "e, open", "2", 1, "%30", 1, true),
+			at(idF, home, "f", "2", 1, "%30", 3, false),
+			notInstance,
+			at(idI, a, "i, a stack no row holds", "3", 1, "%5\t0", 1, false),
+			at(idH, home, "h, open", "", 0, "", 0, false),
+			at(idA, b, "a, saved twice", "4", 1, "", 0, false),
+		},
+		Panes: []savedPane{
+			other(shell, "1", 3, "%20", 1, true), other(gone, "1", 3, "%20", 4, false),
+			other(shell, "2", 1, "%30", 2, false),
+			other(shell, "2", 2, "%40", 2, false),
+			other(shell, "5", 1, "%50", 1, false),
+		},
+	}))))
+	backupAt(t, dir, now.Add(-2*time.Hour), savedSession{ID: idC, Config: one, Cwd: home, Title: "older"})
+
+	r := restorer{dir: t.TempDir()}
+	var out, notes bytes.Buffer
+	if err := r.start(&notes, noClaude(t, home), dir, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.all(&out, &notes, home, dir, "0", now); err != nil {
+		t.Fatal(err)
+	}
+	row := func(f ...string) string { return strings.Join(f, "\t") }
+	shellIn := func(cwd, session, stack, open string) string {
+		return row("-", "-", cwd, "-", "-", "-", session, "-", stack, open)
+	}
+	want := []string{
+		row(idA, "1", a, "-", "-", "-", "1", "a", "-", "-"),
+		shellIn(b, "1", "-", "-"),
+		shellIn(shell, "1", newest+"/%20", "open"),
+		row(idC, "1", home, "-", "-", "-", "1", "c", newest+"/%20", "-"),
+		shellIn("-", "1", newest+"/%20", "-"),
+		shellIn("-", "1", newest+"/%20", "-"),
+		shellIn(shell, "2", newest+"/%30", "-"),
+		row(idF, "1", home, "-", "-", "-", "2", "f", newest+"/%30", "-"),
+		shellIn(a, "2", newest+"/%40", "open"),
+		shellIn(shell, "2", newest+"/%40", "-"),
+		shellIn(a, "3", "-", "-"),
+		shellIn(shell, "5", newest+"/%50", "-"),
+	}
+	if got := lines(out.String()); !reflect.DeepEqual(got, want) {
+		t.Errorf("rows =\n%q\nwant\n%q", got, want)
+	}
+	wantNotes := "claude-sessions: a shell in place of \"b, no conversation\" (~/work/b): its conversation is gone from profile 1\n" +
+		"claude-sessions: a shell in place of \"d, no directory\" (~/gone): its directory is gone\n" +
+		"claude-sessions: left out \"e, open\" (~): it is open\n" +
+		"claude-sessions: a shell in place of \"g, not an instance\" (~/work/a): the backup can't say how to start it\n" +
+		"claude-sessions: a shell in place of \"i, a stack no row holds\" (~/work/a): the backup can't say how to start it\n" +
+		"claude-sessions: left out \"h, open\" (~): it is open\n"
+	if notes.String() != wantNotes {
+		t.Errorf("notes =\n%s\nwant\n%s", notes.String(), wantNotes)
+	}
+}
+
+// TestAllRefuses an index no backup is listed at, a name state.json gives
+// that is no backup's in the directory, and a backup gone since start listed
+// it, writing no row for any.
+func TestAllRefuses(t *testing.T) {
+	home := t.TempDir()
+	one := filepath.Join(home, ".claude-1")
+	conversation(t, one, home, idA, "hello")
+	dir := filepath.Join(home, "backups")
+	now := time.Now()
+	real := backupAt(t, dir, now, savedSession{ID: idA, Config: one, Cwd: home, Title: "hello"})
+	outside := backupAt(t, home, now, savedSession{ID: idA, Config: one, Cwd: home, Title: "outside"})
+	r := restorer{dir: t.TempDir()}
+	if err := r.saveState(restoreState{Backups: []restoreBackup{{Name: real}, {Name: "../" + outside}}}); err != nil {
+		t.Fatal(err)
+	}
+	try := func(n, want string) {
+		t.Helper()
+		var out, notes bytes.Buffer
+		if err := r.all(&out, &notes, home, dir, n, now); err == nil || err.Error() != want || out.Len() != 0 {
+			t.Errorf("all %q = %v, rows %q; want %s and none", n, err, out.String(), want)
+		}
+	}
+	for _, n := range []string{"", "x", "-1", "2"} {
+		try(n, "no backup "+strconv.Quote(n)+" listed")
+	}
+	try("1", "backup "+strconv.Quote("../"+outside)+" is gone")
+	if err := os.Remove(filepath.Join(dir, real)); err != nil {
+		t.Fatal(err)
+	}
+	try("0", "backup "+strconv.Quote(real)+" is gone")
 }
