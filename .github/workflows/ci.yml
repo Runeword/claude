@@ -39,10 +39,20 @@ jobs:
           private-key: ${{ secrets.INPUTS_APP_PRIVATE_KEY }}
           repositories: permeance,claude-sandbox
           permission-contents: read
-      # flake.nix fetches those inputs over ssh; in this step git rewrites the
-      # address to https with the token. On Linux the checks include the
-      # launcher's dry run through claude-sandbox (claude-launcher).
+      # flake.nix fetches those inputs over ssh; in the two steps that fetch
+      # them, git rewrites the address to https with the token. On Linux the
+      # checks include the launcher's dry run through claude-sandbox
+      # (claude-launcher).
       - run: nix flake check -L --keep-going
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.inputs-token.outputs.token }}@github.com/Runeword/.insteadOf
+          GIT_CONFIG_VALUE_0: ssh://git@github.com/Runeword/
+      # On the Mac: Seatbelt as Claude Code applies it with settings.darwin.json,
+      # and claude-macos.bash from the claude-sandbox revision flake.lock pins,
+      # under Apple's /bin/bash 3.2 (the script's header has the rest).
+      - if: ${{ runner.os == 'macOS' && !cancelled() }}
+        run: .github/scripts/macos-sandbox.sh
         env:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.inputs-token.outputs.token }}@github.com/Runeword/.insteadOf
