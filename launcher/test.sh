@@ -27,6 +27,15 @@ has() {
     grep -qxF -- "$line" "$dir/argv" || return 1
   done
 }
+# Where claude-launch records, on macOS, what it handed each session, as it
+# and claude-sessions find it.
+case ${XDG_STATE_HOME:-} in
+  /*) launches=$XDG_STATE_HOME/claude-sessions/launches ;;
+  *) launches=$HOME/.local/state/claude-sessions/launches ;;
+esac
+# recorded DIR: the record of the launch whose claude saved to DIR, which is
+# named after claude's PID.
+recorded() { cat "$launches/$(cat "$1/pid")"; }
 
 # A plain launch, with no profile named: ~/.claude-1, made and marked, with
 # this OS's overlay and the commands linked. With CLAUDE_SANDBOX=0 there is no
@@ -221,6 +230,75 @@ if grep -qx JIRA_API_TOKEN=fake-jira-token "$OUT/env" 2>/dev/null && ! grep -q f
   ok "on macOS a jira session goes through claude-macos, which hands claude the token in its environment"
 else
   fail "on macOS a jira session does not get its token through claude-macos: $(cat "$TMPDIR/darwin-jira.err")"
+fi
+
+# On macOS, where claude-sessions can't read claude's environment, the launch
+# records what it handed the session, in a file named after claude's process:
+# nothing for the plain session, jira for the jira one. On Linux it records
+# nothing: the backup reads claude's environment there.
+if [ -f "$launches/$(cat "$TMPDIR/darwin/pid")" ] && [ -z "$(recorded "$TMPDIR/darwin")" ] &&
+  [ "$(recorded "$TMPDIR/darwin-jira")" = jira ]; then
+  ok "on macOS a launch records the credentials it handed the session, by claude's PID: none, then jira"
+else
+  fail "on macOS the launches recorded '$(recorded "$TMPDIR/darwin" 2>&1)' and '$(recorded "$TMPDIR/darwin-jira" 2>&1)'"
+fi
+if [ "$os" = linux ]; then
+  if [ ! -e "$launches/$(cat "$TMPDIR/plain/pid")" ]; then
+    ok "on Linux a launch records nothing: claude-sessions reads claude's environment there"
+  else
+    fail "on Linux a launch recorded '$(recorded "$TMPDIR/plain")'"
+  fi
+fi
+
+# The line the terminal sends: __claude_build_cmd (Runeword/terminal,
+# sources/.config/shell/functions/claude.bash) builds this very line for a
+# session in profile 7 with gh, jira, two extra hosts and two plugins,
+# resuming "a b", and the terminal's zsh-claude topic checks that it does.
+# There `nix run <flake> --` stands where the launcher does here, and a shell
+# evals the line, as sent does. A change to the line on either side changes
+# both copies.
+# shellcheck disable=SC2016 # $HOME is the eval's to expand, as in the terminal
+sent_env='CLAUDE_SANDBOX_ALLOW_GH=1 CLAUDE_SANDBOX_ALLOW_JIRA=1 CLAUDE_SANDBOX_NET_ALLOW=a.example\ \*.b.example CLAUDE_CONFIG_DIR=$HOME/.claude-7 CLAUDE_PLUGINS=nix-mcp\ memory-gate'
+sent_args='--resume a\ b '
+# sent LAUNCHER NAME=VALUE...: runs the line, LAUNCHER in nix run's place,
+# with the test's own variables (OUT and the like) just before it.
+sent() {
+  local launcher=$1
+  shift
+  eval "$sent_env $(printf '%q ' "$@")$launcher $sent_args"
+}
+# received DIR: claude got all of the line: its arguments last, the two
+# plugins alone, the profile prepared, and the extra hosts as they were.
+received() {
+  [ "$(tail -n 4 "$1/argv" | tr '\n' '|')" = "--effort|max|--resume|a b|" ] &&
+    [ "$(grep -c -x -- --plugin-dir "$1/argv")" = 2 ] &&
+    has "$1" "@wrapper@/.claude/plugins/nix-mcp" "@wrapper@/.claude/plugins/memory-gate" &&
+    grep -qx "CLAUDE_CONFIG_DIR=$HOME/.claude-7" "$1/env" && [ -f "$HOME/.claude-7/.claude-launch" ] &&
+    grep -qxF 'CLAUDE_SANDBOX_NET_ALLOW=a.example *.b.example' "$1/env"
+}
+OUT=$TMPDIR/sent-darwin
+# Output goes to files: claude-macos leaves a watcher behind.
+sent @darwin@/bin/claude-launch OUT="$OUT" TMPDIR="$TMPDIR/macos" \
+  >"$TMPDIR/sent-darwin.out" 2>"$TMPDIR/sent-darwin.err" || true
+if received "$OUT" 2>/dev/null && grep -qx JIRA_API_TOKEN=fake-jira-token "$OUT/env" &&
+  [ "$(recorded "$OUT" | tr '\n' ' ')" = "gh jira " ]; then
+  ok "on macOS the line the terminal sends reaches claude whole, jira's token included, and the launch records gh and jira"
+else
+  fail "on macOS the line the terminal sends does not reach claude whole: $(tr '\n' ' ' <"$OUT/argv" 2>/dev/null) $(cat "$TMPDIR/sent-darwin.err")"
+fi
+if [ "$os" = linux ]; then
+  OUT=$TMPDIR/sent-linux
+  mkdir -p "$OUT"
+  if sent @sandboxed@/bin/claude-launch OUT="$OUT" >"$OUT/argv" 2>"$OUT/err"; then
+    if received "$OUT" && has "$OUT" --unshare-net &&
+      grep -qx GH_TOKEN=fake-gh-token "$OUT/env" && grep -qx JIRA_API_TOKEN=fake-jira-token "$OUT/env"; then
+      ok "on Linux the line the terminal sends reaches claude-sandbox whole, with both tokens and the network filtered"
+    else
+      fail "on Linux the line the terminal sends does not reach claude-sandbox whole: $(tr '\n' ' ' <"$OUT/argv" | tail -c 600)"
+    fi
+  else
+    fail "on Linux the line the terminal sends did not reach bwrap: $(cat "$OUT/err")"
+  fi
 fi
 
 # The microVM runs its own claude, after its --check-cwd gate, with the bypass
