@@ -57,6 +57,7 @@ func TestCheckCommand(t *testing.T) {
 		{"git show", "git show HEAD", false},
 		{"git branch", "git branch -a", false},
 		{"git tag", "git tag", false},
+		{"git for-each-ref", "git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads", false},
 
 		// Safe global flags are skipped to find the subcommand.
 		{"git -C path status", "git -C /tmp status", false},
