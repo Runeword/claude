@@ -23,7 +23,8 @@
 #   2. the profile (claude-profile prepare) and the project (claude-profile
 #      project);
 #   3. the plugins' secrets, from pass into the environment, never argv;
-#   4. the open-session lock claude-sessions reads (Linux);
+#   4. what claude-sessions reads of the session: the open-session lock
+#      (Linux), or the record of the credentials it was handed (macOS);
 #   5. exec: claude under claude-sandbox (Linux), under claude-macos (macOS, a
 #      session holding a credential), in the microVM, or as it is.
 # A refusal goes to stderr, with a non-zero status; in a tmux pane, the
@@ -136,6 +137,30 @@ if [ -n "$flock" ] && [ "${CLAUDE_LAUNCH_VM:-0}" != 1 ]; then
   if file=$(mktemp "$CLAUDE_CONFIG_DIR/open-sessions/XXXXXXXX"); then
     export CLAUDE_SESSIONS_OPEN="$file"
     lock=("$flock" -F "$file")
+  fi
+fi
+
+# What the session was handed, for claude-sessions' backup on macOS, where it
+# can't read another process's environment (packages/sessions/backup.go,
+# launchConnections): each credential's name, one per line, in a file named
+# after this process, which claude keeps (claude-macos execs it in turn),
+# written whole, by a rename. It goes in claude-sessions/launches under
+# $XDG_STATE_HOME, else under ~/.local/state, where Seatbelt lets no command
+# write. On Linux the backup reads claude's environment itself; the microVM's
+# sessions the restore doesn't start. A record that can't be written costs
+# the restore this session's credentials, which it then starts without.
+if [ "$host_os" != Linux ] && [ "${CLAUDE_LAUNCH_VM:-0}" != 1 ]; then
+  case ${XDG_STATE_HOME:-} in
+    /*) launches=$XDG_STATE_HOME/claude-sessions/launches ;;
+    *) launches=$HOME/.local/state/claude-sessions/launches ;;
+  esac
+  handed=""
+  if [ "${CLAUDE_SANDBOX_ALLOW_GH:-0}" = 1 ]; then handed+=$'gh\n'; fi
+  if [ "${CLAUDE_SANDBOX_ALLOW_JIRA:-0}" = 1 ]; then handed+=$'jira\n'; fi
+  if [ "${CLAUDE_SANDBOX_ALLOW_FIREBASE:-0}" = 1 ]; then handed+=$'firebase\n'; fi
+  if ! { mkdir -p "$launches" && record=$(mktemp "$launches/.$$.XXXXXX") &&
+    printf '%s' "$handed" >"$record" && mv -f "$record" "$launches/$$"; }; then
+    echo "claude: could not record the credentials of this session in $launches; a restore will start it without them" >&2
   fi
 fi
 
