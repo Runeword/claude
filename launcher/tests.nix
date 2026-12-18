@@ -20,11 +20,13 @@ let
     fi
   '';
   # Stand-in claude: saves the argv it was handed, one per line, its
-  # environment and the lock's state to $OUT.
+  # environment, its PID (claude-launch's, which each launcher execs in turn)
+  # and the lock's state to $OUT.
   fakeClaude = pkgs.writeShellScriptBin "claude" ''
     mkdir -p "$OUT"
     printf '%s\n' "$@" >"$OUT/argv"
     env >"$OUT/env"
+    echo "$$" >"$OUT/pid"
     ${lockState}
   '';
   # Stand-in bwrap for the sandbox's dry run: prints the argv claude-sandbox
@@ -38,6 +40,7 @@ let
   fakePass = pkgs.writeShellScriptBin "pass" ''
     case "$*" in
       "show FIGMA_TOKEN") echo fake-figma-key ;;
+      "show claude/gh-token") echo fake-gh-token ;;
       "show claude/jira-token") echo fake-jira-token ;;
       *) exit 1 ;;
     esac
@@ -52,7 +55,7 @@ let
 in
 permeance.tests.mkSmoke {
   name = "claude-launcher";
-  description = "claude-launch prepares only a profile of its own, from the bundled or the live config tree, refuses an overlay that doesn't merge, loads the default or the picked plugins and refuses an unknown one, drops what a session planted in the profile and the project, hands a plugin's secret over in the environment, runs claude in flock's place under the open-session lock, confines it in claude-sandbox on Linux with the bypass flag and the profile's settings pinned, runs it under Seatbelt alone on macOS without the flag and through claude-macos for a credential, starts the microVM's own claude and refuses what it can't carry, and claude-plugins lists the plugins";
+  description = "claude-launch prepares only a profile of its own, from the bundled or the live config tree, refuses an overlay that doesn't merge, loads the default or the picked plugins and refuses an unknown one, drops what a session planted in the profile and the project, hands a plugin's secret over in the environment, runs claude in flock's place under the open-session lock, confines it in claude-sandbox on Linux with the bypass flag and the profile's settings pinned, runs it under Seatbelt alone on macOS without the flag and through claude-macos for a credential, records there what each session was handed for claude-sessions, takes the very line the terminal sends, starts the microVM's own claude and refuses what it can't carry, and claude-plugins lists the plugins";
   script = ". ${
     pkgs.replaceVars ./test.sh {
       inherit wrapper main direct;
