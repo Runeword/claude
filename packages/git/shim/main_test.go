@@ -49,6 +49,7 @@ func TestCheck(t *testing.T) {
 		{"ls-files", []string{"ls-files"}, false},
 		{"blame", []string{"blame", "foo.go"}, false},
 		{"tag", []string{"tag"}, false},
+		{"for-each-ref", []string{"for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"}, false},
 
 		// Safe global flags before the subcommand are skipped (legitimate usage).
 		{"-C path then allowed", []string{"-C", "/tmp", "log"}, false},
