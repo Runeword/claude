@@ -427,8 +427,8 @@ func backupAt(t *testing.T, dir string, at time.Time, sessions ...savedSession) 
 
 // registryMachine is a host as macOS has it: no /proc, so the sessions come
 // from Claude Code's registry in each profile and ps's table, and the
-// credentials from the tmux panes' start commands. Its claudes are in every
-// state backup tells apart.
+// credentials from what claude-launch recorded of each (launchConnections).
+// Its claudes are in every state backup tells apart.
 func registryMachine(t *testing.T) (host, *machine) {
 	t.Helper()
 	m := &machine{home: t.TempDir()}
@@ -480,14 +480,28 @@ func registryMachine(t *testing.T) (host, *machine) {
 		"  913   300 Sat Oct 17 09:00:00 2026 claude",
 		"garbage",
 	}, "\n") + "\n"
+	// What claude-launch recorded: claude 101 was handed jira and firebase,
+	// recorded just after it started (claude-launch execs claude-macos, which
+	// execs claude, all one process); 202's record is an earlier process's,
+	// one that had its PID, recorded before 202 started.
+	launches := filepath.Join(m.home, "state", "claude-sessions", "launches")
+	record := func(pid int, at time.Time, names ...string) {
+		t.Helper()
+		path := filepath.Join(launches, strconv.Itoa(pid))
+		write(t, path, names...)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(101, time.Date(2026, time.October, 7, 8, 23, 46, 0, time.UTC), "jira", "firebase")
+	record(202, time.Date(2026, time.October, 17, 8, 0, 0, 0, time.UTC), "gh")
 	h := host{
-		home: m.home,
-		ps:   func() ([]byte, error) { return []byte(table), nil },
+		home:     m.home,
+		ps:       func() ([]byte, error) { return []byte(table), nil },
+		launches: launches,
 		panes: func() map[int]pane {
 			return map[int]pane{
-				// The sandbox-free macOS launch: the pane's shell execs
-				// claude-macos, which execs claude, all one process.
-				101: {session: "work", window: 3, start: `"CLAUDE_SANDBOX_ALLOW_FIREBASE=1 CLAUDE_SANDBOX_ALLOW_JIRA=1 FIGMA_API_KEY=$(pass show \"\${FIGMA_TOKEN_PASS:-FIGMA_TOKEN}\" 2>/dev/null) CLAUDE_CODE_SYNTAX_HIGHLIGHT=false CLAUDE_CONFIG_DIR=\$HOME/.claude-1 /p/claude-macos claude  --plugin-dir /p/nix-lsp --plugin-dir /p/figma-mcp --resume ` + idB + ` "`},
+				101: {session: "work", window: 3},
 				300: {session: "other", window: 1},
 			}
 		},
@@ -544,24 +558,84 @@ func TestRestoreLeavesOutWhatTheRegistrySaysIsOpen(t *testing.T) {
 	}
 }
 
-func TestConnectionsOf(t *testing.T) {
-	tests := []struct {
-		name, start string
-		want        []string
-	}{
-		{"as tmux quotes it", `"CLAUDE_SANDBOX_ALLOW_FIREBASE=1 CLAUDE_SANDBOX_ALLOW_JIRA=1 CLAUDE_SANDBOX_NET_ALLOW=a.example\\ b.example CLAUDE_CODE_SYNTAX_HIGHLIGHT=false CLAUDE_CONFIG_DIR=\$HOME/.claude-1 claude "`, []string{"jira", "firebase"}},
-		{"unquoted", `CLAUDE_SANDBOX_ALLOW_GH=1 claude`, []string{"gh"}},
-		{"single-quoted", `'CLAUDE_SANDBOX_ALLOW_GH=1 claude'`, []string{"gh"}},
-		{"turned off", `"CLAUDE_SANDBOX_ALLOW_GH=0 CLAUDE_CONFIG_DIR=\$HOME/.claude-1 claude"`, nil},
-		{"past the command's start", `"CLAUDE_CODE_SYNTAX_HIGHLIGHT=false claude CLAUDE_SANDBOX_ALLOW_GH=1 --resume x"`, nil},
-		{"one it doesn't know", `"CLAUDE_SANDBOX_ALLOW_GOOGLE_WORKSPACE=1 claude"`, nil},
-		{"a pane started with the shell", ``, nil},
-	}
-	for _, tt := range tests {
-		if got := connectionsOf(tt.start); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("%s: connectionsOf = %q, want %q", tt.name, got, tt.want)
+// TestLaunchConnections reads what claude-launch recorded of the claude it
+// started: the connections its file names, in the order connections has them,
+// when the file was written once the process had started. An earlier
+// process's file, which had the same PID, says nothing; nor does anything but
+// a regular file, a name it doesn't know, or a start ps didn't write.
+func TestLaunchConnections(t *testing.T) {
+	dir := t.TempDir()
+	start := "Wed Oct 7 08:23:45 2026" // as parsePS joins ps's lstart
+	began := time.Date(2026, time.October, 7, 8, 23, 45, 0, time.UTC)
+	record := func(pid int, at time.Time, names ...string) {
+		t.Helper()
+		path := filepath.Join(dir, strconv.Itoa(pid))
+		write(t, path, names...)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
 		}
 	}
+	record(1, began.Add(time.Second), "firebase", "gh", "jira")
+	record(2, began, "slack", "jira")
+	record(3, began.Add(-time.Second), "gh")
+	record(4, began.Add(time.Second))
+	if err := os.Mkdir(filepath.Join(dir, "5"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "1"), filepath.Join(dir, "6")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name  string
+		dir   string
+		pid   int
+		start string
+		want  []string
+	}{
+		{"recorded after the process started", dir, 1, start, []string{"gh", "jira", "firebase"}},
+		{"recorded the second it started, with a name it doesn't know", dir, 2, start, []string{"jira"}},
+		{"recorded before the process started", dir, 3, start, nil},
+		{"recorded with none", dir, 4, start, nil},
+		{"a directory", dir, 5, start, nil},
+		{"a symlink", dir, 6, start, nil},
+		{"not recorded", dir, 7, start, nil},
+		{"a start ps didn't write", dir, 1, "yesterday", nil},
+		{"no directory", "", 1, start, nil},
+	} {
+		if got := launchConnections(tt.dir, tt.pid, tt.start); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: launchConnections = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestPruneLaunches removes the record of a process that no longer runs, and
+// what else a launch left there, once it is staleAfter old, and keeps a
+// running process's record however old, and one just written, whose process
+// ps may not have listed yet.
+func TestPruneLaunches(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	old := now.Add(-2 * staleAfter)
+	for name, at := range map[string]time.Time{"101": old, "202": old, "303": now, ".303.tmp": old, ".404.tmp": now} {
+		path := filepath.Join(dir, name)
+		write(t, path, "gh")
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneLaunches(dir, map[int]string{101: "Wed Oct 7 08:23:45 2026"}, now)
+	var left []string
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		left = append(left, f.Name())
+	}
+	if want := []string{".404.tmp", "101", "303"}; !reflect.DeepEqual(left, want) {
+		t.Errorf("left %q, want %q", left, want)
+	}
+	pruneLaunches("", nil, now) // no directory: nothing to prune
 }
 
 func TestParsePS(t *testing.T) {
@@ -627,18 +701,18 @@ func TestRegistryFindsARealProcess(t *testing.T) {
 // directory holding a newline can make it, or not listed.
 func TestParsePanes(t *testing.T) {
 	out := strings.Join([]string{
-		// A pane alone, whose command holds a tab.
-		"10\t1\t1\t%1\t\t\t\tsh -c \"a\tb\"",
+		// A pane alone.
+		"10\t1\t1\t%1\t\t\t",
 		// A stack in window 2 of session work: its header, the open pane
 		// under it, and two panes folded away into the stacks session.
-		"20\t2\twork\t%20\t\t%22 %21 %23\t%21\tsh stack-header.sh",
-		"21\t2\twork\t%21\t%20\t\t\tclaude",
-		"22\t1\tstacks\t%22\t%20\t\t\tclaude",
-		"23\t2\tstacks\t%23\t%20\t\t\tclaude",
+		"20\t2\twork\t%20\t\t%22 %21 %23\t%21",
+		"21\t2\twork\t%21\t%20\t\t",
+		"22\t1\tstacks\t%22\t%20\t\t",
+		"23\t2\tstacks\t%23\t%20\t\t",
 		// Folded away, its header gone.
-		"30\t3\tstacks\t%30\t%99\t\t\tclaude",
+		"30\t3\tstacks\t%30\t%99\t\t",
 		// Naming a header that doesn't hold it.
-		"40\t3\twork\t%40\t%20\t\t\tclaude",
+		"40\t3\twork\t%40\t%20\t\t",
 		"garbage",
 		"",
 	}, "\n")
@@ -655,13 +729,13 @@ func TestParsePanes(t *testing.T) {
 		"",
 	}, "\n")
 	want := map[int]pane{
-		10: {session: "1", window: 1, start: "sh -c \"a\tb\"", cwd: "/w/a\tb"},
-		20: {session: "work", window: 2, start: "sh stack-header.sh", cwd: "/w"},
-		21: {session: "work", window: 2, start: "claude", cwd: "/w/x", stack: "%20", place: 2, open: true},
-		22: {session: "work", window: 2, start: "claude", cwd: "/w/y", stack: "%20", place: 1},
-		23: {session: "work", window: 2, start: "claude", stack: "%20", place: 3},
-		30: {session: "stacks", window: 3, start: "claude", cwd: "/odd"},
-		40: {session: "work", window: 3, start: "claude"},
+		10: {session: "1", window: 1, cwd: "/w/a\tb"},
+		20: {session: "work", window: 2, cwd: "/w"},
+		21: {session: "work", window: 2, cwd: "/w/x", stack: "%20", place: 2, open: true},
+		22: {session: "work", window: 2, cwd: "/w/y", stack: "%20", place: 1},
+		23: {session: "work", window: 2, stack: "%20", place: 3},
+		30: {session: "stacks", window: 3, cwd: "/odd"},
+		40: {session: "work", window: 3},
 	}
 	if got := parsePanes(out, dirs); !reflect.DeepEqual(got, want) {
 		t.Errorf("parsePanes =\n%+v\nwant\n%+v", got, want)
