@@ -116,21 +116,23 @@ var connections = []struct{ name, flag string }{
 // host is where backup finds the open sessions. On Linux: the /proc it reads,
 // the user whose sessions they are, how many times it looks for a claude to
 // start a process and what passes the time between two looks. Elsewhere proc
-// is "", and ps lists the processes, for the registry. Everywhere: $HOME,
-// which holds the profiles, and the tmux panes.
+// is "", ps lists the processes, for the registry, and launches holds what
+// claude-launch recorded of each claude it started there (launchConnections).
+// Everywhere: $HOME, which holds the profiles, and the tmux panes.
 type host struct {
-	proc  string
-	uid   uint32
-	looks int
-	wait  func()
-	ps    func() ([]byte, error)
-	home  string
-	panes func() map[int]pane
+	proc     string
+	uid      uint32
+	looks    int
+	wait     func()
+	ps       func() ([]byte, error)
+	launches string
+	home     string
+	panes    func() map[int]pane
 }
 
 func defaultHost() (host, error) {
 	home, err := os.UserHomeDir()
-	h := host{home: home, panes: tmuxPanes, ps: psTable}
+	h := host{home: home, panes: tmuxPanes, ps: psTable, launches: launchDir(home)}
 	if runtime.GOOS == "linux" {
 		h.proc, h.uid = "/proc", uint32(os.Getuid())
 		h.looks, h.wait = int(lookFor/lookEvery), func() { time.Sleep(lookEvery) }
@@ -138,15 +140,14 @@ func defaultHost() (host, error) {
 	return h, err
 }
 
-// pane is a tmux pane: its session, its window's index, the command it was
-// started with, as tmux quotes it, and its directory, as tmux sees it (its
-// foreground process's). A pane in a stack has its stack's session and
-// window, where the stack's header is, and the stack, by the header's pane
-// id, its place in it from 1 and whether it is the stack's open pane.
+// pane is a tmux pane: its session, its window's index, and its directory, as
+// tmux sees it (its foreground process's). A pane in a stack has its stack's
+// session and window, where the stack's header is, and the stack, by the
+// header's pane id, its place in it from 1 and whether it is the stack's open
+// pane.
 type pane struct {
 	session string
 	window  int
-	start   string
 	cwd     string
 	stack   string
 	place   int
@@ -157,13 +158,14 @@ type pane struct {
 // process it started, its window's index, its session, its id, its stack's
 // header (@stack_head, which the terminal's stack.sh sets on each pane of a
 // stack), and, on a header, its stack's panes in their order and its open
-// one (@stack_members, @stack_open); then the command the pane started,
-// last, which may hold a tab.
-const panesFormat = "#{pane_pid}\t#{window_index}\t#{session_name}\t#{pane_id}\t#{@stack_head}\t#{@stack_members}\t#{@stack_open}\t#{pane_start_command}"
+// one (@stack_members, @stack_open). Not the command the pane started: what
+// a session was handed, backup takes from its launch (launchConnections),
+// not from how the terminal spelled the command.
+const panesFormat = "#{pane_pid}\t#{window_index}\t#{session_name}\t#{pane_id}\t#{@stack_head}\t#{@stack_members}\t#{@stack_open}"
 
 // dirsFormat is what tmuxPanes asks tmux of each pane in a list of its own:
-// its id, then its directory, which may hold a tab too, and so can't share a
-// line with the command.
+// its id, then its directory, which may hold a tab or a newline, and so
+// can't share a line with the fields above.
 const dirsFormat = "#{pane_id}\t#{pane_current_path}"
 
 // tmuxPanes is every pane of the tmux server this runs under, by the PID of
@@ -207,8 +209,8 @@ func parsePanes(out, dirs string) map[int]pane {
 	var all []listed
 	byID := map[string]listed{}
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.SplitN(line, "\t", 8)
-		if len(f) != 8 {
+		f := strings.SplitN(line, "\t", 7)
+		if len(f) != 7 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(f[0])
@@ -216,7 +218,7 @@ func parsePanes(out, dirs string) map[int]pane {
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		l := listed{pid: pid, p: pane{session: f[2], window: window, start: f[7]}, id: f[3], head: f[4], members: f[5], open: f[6]}
+		l := listed{pid: pid, p: pane{session: f[2], window: window}, id: f[3], head: f[4], members: f[5], open: f[6]}
 		if !twice[l.id] {
 			l.p.cwd = cwds[l.id]
 		}
@@ -491,18 +493,17 @@ func newSession(proc string, kids []int, before map[int]bool) string {
 // the session it has open, its profile (CLAUDE_CONFIG_DIR), its directory, its
 // plugins, and the credentials it was handed, with the extra hosts of its
 // network filter. Where its environment can't be read (macOS shows no other
-// process's), connsFromPane says to take the credentials from the command its
-// tmux pane was started with. err says why it can't be saved.
+// process's), the credentials come from what its launch recorded
+// (launchConnections). err says why it can't be saved.
 type claudeProc struct {
-	pid           int
-	id            string
-	config        string
-	cwd           string
-	plugins       []string
-	conns         []string
-	netAllow      string
-	connsFromPane bool
-	err           error
+	pid      int
+	id       string
+	config   string
+	cwd      string
+	plugins  []string
+	conns    []string
+	netAllow string
+	err      error
 }
 
 // claudes is the process table and the claudes run in a terminal.
@@ -590,13 +591,15 @@ type registryEntry struct {
 // counts while its process is the one that wrote it, which ps says as Claude
 // Code itself checks it: the process started when the entry's procStart says
 // (or, an entry without one, runs a claude). A background agent's entry, or a
-// spare's, is left out, as the terminal-less claudes are on Linux.
+// spare's, is left out, as the terminal-less claudes are on Linux. The
+// credentials each was handed are those its launch recorded.
 func (h host) registryClaudes() (map[int]procStat, []claudeProc, error) {
 	out, err := h.ps()
 	if err != nil {
 		return nil, nil, fmt.Errorf("finding the open sessions runs ps: %w", err)
 	}
 	ps, started, commands := parsePS(out)
+	pruneLaunches(h.launches, started, time.Now())
 	entries, _ := os.ReadDir(h.home)
 	var found []claudeProc
 	for _, profile := range entries {
@@ -627,7 +630,8 @@ func (h host) registryClaudes() (map[int]procStat, []claudeProc, error) {
 			}
 			c := claudeProc{
 				pid: pid, id: e.SessionID, config: config, cwd: e.Cwd,
-				plugins: pluginsOf(strings.Fields(commands[pid])), connsFromPane: true,
+				plugins: pluginsOf(strings.Fields(commands[pid])),
+				conns:   launchConnections(h.launches, pid, start),
 			}
 			switch {
 			case !uuidRE.MatchString(e.SessionID):
@@ -664,27 +668,73 @@ func parsePS(out []byte) (map[int]procStat, map[int]string, map[int]string) {
 	return ps, started, commands
 }
 
-// connectionsOf is the credentials the command a tmux pane started with hands
-// its claude: __claude_build_cmd opens it with a CLAUDE_SANDBOX_ALLOW_<NAME>=1
-// word for each, then the network filter's extra hosts, before anything else.
-// tmux quotes the command it shows (#{pane_start_command} is "…"), which
-// those words never need.
-func connectionsOf(start string) []string {
-	given := map[string]bool{}
-	for _, word := range strings.Fields(strings.TrimLeft(start, `"'`)) {
-		name, value, ok := strings.Cut(word, "=")
-		if !ok || !strings.HasPrefix(name, "CLAUDE_SANDBOX_") {
-			break
-		}
-		given[name] = value == "1"
+// lstartLayout is how ps writes when a process started (lstart, in the C
+// locale), as parsePS joins its five words.
+const lstartLayout = "Mon Jan _2 15:04:05 2006"
+
+// launchConnections is the credentials claude-launch handed the claude it
+// started as process pid, as it recorded them on macOS
+// (launcher/claude-launch.bash): a file in dir named after the process, which
+// claude keeps from its launch (each execs the next), with one connection's
+// name per line, written before claude ran. The process started at start
+// (psTable's lstart, in UTC): a file older than that is an earlier process's
+// that had the same PID, and says nothing of this one. A claude no launch
+// recorded was handed none. Only a regular file is read, and of it only the
+// names connections lists.
+func launchConnections(dir string, pid int, start string) []string {
+	if dir == "" {
+		return nil
+	}
+	began, err := time.ParseInLocation(lstartLayout, start, time.UTC)
+	if err != nil {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(pid)), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }() // read only
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.ModTime().Before(began) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return nil
+	}
+	named := map[string]bool{}
+	for _, name := range strings.Fields(string(data)) {
+		named[name] = true
 	}
 	var conns []string
 	for _, c := range connections {
-		if given[c.flag] {
+		if named[c.name] {
 			conns = append(conns, c.name)
 		}
 	}
 	return conns
+}
+
+// pruneLaunches removes from dir what launchConnections will never read
+// again: the record of a process that no longer runs (it isn't in started),
+// and whatever else is there, once it is staleAfter old, since a launch writes
+// its record just before claude starts, which can be after ps listed the
+// processes.
+func pruneLaunches(dir string, started map[int]string, now time.Time) {
+	if dir == "" {
+		return
+	}
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		if pid, err := strconv.Atoi(f.Name()); err == nil {
+			if _, runs := started[pid]; runs {
+				continue
+			}
+		}
+		if info, err := f.Info(); err == nil && now.Sub(info.ModTime()) > staleAfter {
+			_ = os.Remove(filepath.Join(dir, f.Name()))
+		}
+	}
 }
 
 // openSessions is the sessions open on this machine, in tmux's order of
@@ -814,9 +864,6 @@ func (h host) describeOpen(ps map[int]procStat, panes map[int]pane, c claudeProc
 				saved.TmuxStack, saved.TmuxStackPlace, saved.TmuxStackOpen = p.stack, p.place, p.open
 			}
 		}
-		if c.connsFromPane {
-			saved.Connections = connectionsOf(p.start)
-		}
 	}
 	return saved, nil
 }
@@ -865,15 +912,29 @@ func tilde(home, path string) string {
 	return path
 }
 
-// backupDir is where backup keeps its files: claude-sessions/backups in
+// stateDir is where claude-sessions keeps its files: claude-sessions in
 // $XDG_STATE_HOME, else in ~/.local/state. The sandbox launcher binds neither
-// writable, so no session can rewrite what restore will start.
-func backupDir(home string) string {
+// writable, and Seatbelt's settings (settings.darwin.json) let no command
+// write there, so no session can rewrite what restore will start, nor the
+// credentials a launch recorded.
+func stateDir(home string) string {
 	state := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(state) {
 		state = filepath.Join(home, ".local", "state")
 	}
-	return filepath.Join(state, "claude-sessions", "backups")
+	return filepath.Join(state, "claude-sessions")
+}
+
+// backupDir is where backup keeps its backups.
+func backupDir(home string) string {
+	return filepath.Join(stateDir(home), "backups")
+}
+
+// launchDir is where claude-launch records, on macOS, the credentials it
+// handed each claude it started (launchConnections); launcher/claude-launch.bash
+// finds it the same way.
+func launchDir(home string) string {
+	return filepath.Join(stateDir(home), "launches")
 }
 
 // backupName is the file a backup made at t goes to: the names sort as the
