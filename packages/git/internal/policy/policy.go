@@ -55,6 +55,7 @@ var (
 		"rev-parse": {}, "config": {}, "remote": {}, "ls-files": {}, "blame": {},
 		"tag": {}, "version": {}, "rev-list": {}, "merge-base": {}, "ls-tree": {},
 		"cat-file": {}, "check-ignore": {}, "grep": {}, "patch-id": {},
+		"for-each-ref": {},
 	}
 	// Global flags that consume the next argument as their value but are safe
 	// (they relocate the repo/cwd, they do not execute anything). They are
