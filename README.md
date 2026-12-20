@@ -12,6 +12,8 @@ nix run github:Runeword/claude
 
 That runs `claude-launch`: claude with its profile (`~/.claude-1` unless `CLAUDE_CONFIG_DIR` says otherwise) prepared from the config, its default plugins loaded, and, on Linux, the whole process in a bubblewrap sandbox. Every argument goes to claude. `CLAUDE_PLUGINS` picks other plugins (`claude-plugins` lists them), and `CLAUDE_SANDBOX=0` starts claude unsandboxed. A launch only prepares a profile of its own: to let it manage one you already have, `touch` its `.claude-launch` marker once. The bare wrapper is `bin/claude` in the same package.
 
+On Linux, `packages.openshell` is the same claude for OpenShell's sandboxes, where openshell-nix runs it: without comma, firebase-tools and the Playwright MCP, which a sandbox there can't use, its closure is less than half the default's, so a sandbox starts faster.
+
 ## Use it as an input
 
 ```nix
