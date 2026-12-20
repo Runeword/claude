@@ -56,7 +56,7 @@ type pathBeneathAttr struct {
 // before. Renaming across folders (refer), which Landlock denies from ABI 2 on
 // unless it is granted, and truncating (ABI 3) are handled when the kernel has
 // them.
-func confine(protected []string) error {
+func confine(protected, needed []string) error {
 	abi, _, errno := syscall.Syscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
 	if errno != 0 {
 		return fmt.Errorf("%w: %v", errUnavailable, errno)
@@ -77,7 +77,7 @@ func confine(protected []string) error {
 		return fmt.Errorf("creating a Landlock ruleset: %w", errno)
 	}
 	defer func() { _ = syscall.Close(int(ruleset)) }()
-	for _, g := range plan(protected) {
+	for _, g := range plan(protected, needed) {
 		access := fileAccess
 		if g.dir {
 			access = dirAccess
