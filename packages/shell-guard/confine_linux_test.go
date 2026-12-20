@@ -13,25 +13,78 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 const (
 	childHomeVar = "CLAUDE_SHELL_GUARD_TEST_HOME"
+	// childUnlistableVar has the child leave only home listable first.
+	childUnlistableVar = "CLAUDE_SHELL_GUARD_TEST_UNLISTABLE"
 	// noLandlock is the child's exit status when the kernel has no Landlock.
 	noLandlock = 3
+	// accessReadDir is Landlock's right to list a folder (linux/landlock.h),
+	// which the guard leaves alone.
+	accessReadDir = 1 << 3
 )
 
 // TestConfine runs this test binary again as a child that confines itself and
-// tries writes in and beside a protected folder.
+// tries writes in and beside a protected folder: once where it can list every
+// folder, and once where it can list only home and what it holds, as in an
+// OpenShell sandbox, whose Landlock domain leaves / and /home unlistable.
 func TestConfine(t *testing.T) {
 	if home := os.Getenv(childHomeVar); home != "" {
-		os.Exit(child(home))
+		os.Exit(child(home, os.Getenv(childUnlistableVar) != ""))
 	}
-	home := tempDir(t)
-	mkdirs(t, home, ".claude-1/projects/p/memory", "repo")
+	want := []struct{ op, listable, unlistable string }{
+		{"read a memory file", "allowed", "allowed"},
+		{"write a memory file", "denied", "denied"},
+		{"create a memory file", "denied", "denied"},
+		{"remove a memory file", "denied", "denied"},
+		{"create a project", "denied", "denied"},
+		{"move a file into memory", "denied", "denied"},
+		{"write a repo file", "allowed", "allowed"},
+		{"create a repo file", "allowed", "allowed"},
+		{"write a file in the profile", "allowed", "allowed"},
+		{"create a file in the profile", "denied", "denied"},
+		{"create a file in the working directory", "allowed", "allowed"},
+		{"create a temporary file", "allowed", "allowed"},
+		{"write /dev/null", "allowed", "allowed"},
+		{"create a file beside home", "allowed", "denied"},
+	}
+	for _, unlistable := range []bool{false, true} {
+		name := "listable"
+		if unlistable {
+			name = "unlistable"
+		}
+		t.Run(name, func(t *testing.T) {
+			got := runChild(t, unlistable)
+			for _, w := range want {
+				verdict := w.listable
+				if unlistable {
+					verdict = w.unlistable
+				}
+				if got[w.op] != verdict {
+					t.Errorf("%s: %q, want %q", w.op, got[w.op], verdict)
+				}
+			}
+		})
+	}
+}
+
+// runChild lays out a folder that holds home, the working directory, the
+// temporary folder and another folder, runs the child there, and returns what
+// it printed: each operation and its verdict.
+func runChild(t *testing.T, unlistable bool) map[string]string {
+	t.Helper()
+	root := tempDir(t)
+	home := filepath.Join(root, "home")
+	mkdirs(t, root, "home/.claude-1/projects/p/memory", "home/repo", "work", "tmp", "other")
 	touch(t, home, ".claude-1/projects/p/memory/MEMORY.md", ".claude-1/settings.json", "repo/main.go")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestConfine$")
-	cmd.Env = append(os.Environ(), childHomeVar+"="+home)
+	cmd.Env = append(os.Environ(), childHomeVar+"="+home, "TMPDIR="+filepath.Join(root, "tmp"))
+	if unlistable {
+		cmd.Env = append(cmd.Env, childUnlistableVar+"=1")
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -49,30 +102,27 @@ func TestConfine(t *testing.T) {
 			got[name] = verdict
 		}
 	}
-	want := []struct{ op, verdict string }{
-		{"read a memory file", "allowed"},
-		{"write a memory file", "denied"},
-		{"create a memory file", "denied"},
-		{"remove a memory file", "denied"},
-		{"create a project", "denied"},
-		{"move a file into memory", "denied"},
-		{"write a repo file", "allowed"},
-		{"create a repo file", "allowed"},
-		{"write a file in the profile", "allowed"},
-		{"create a file in the profile", "denied"},
-	}
-	for _, w := range want {
-		if got[w.op] != w.verdict {
-			t.Errorf("%s: %q, want %q", w.op, got[w.op], w.verdict)
-		}
-	}
+	return got
 }
 
 // child confines itself as the guard does, with home's .claude-1 as the
-// profile, then tries each operation and prints whether it was allowed.
-func child(home string) int {
+// profile and the work folder beside home as its working directory, then tries
+// each operation and prints whether it was allowed. Unlistable, it first
+// leaves only home and what it holds listable.
+func child(home string, unlistable bool) int {
 	runtime.LockOSThread()
-	err := confine(protectedDirs(home, filepath.Join(home, ".claude-1")))
+	root := filepath.Dir(home)
+	if err := os.Chdir(filepath.Join(root, "work")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	var err error
+	if unlistable {
+		err = listOnlyBeneath(home)
+	}
+	if err == nil {
+		err = confine(protectedDirs(home, filepath.Join(home, ".claude-1")), shellPaths())
+	}
 	if errors.Is(err, errUnavailable) {
 		fmt.Fprintln(os.Stderr, err)
 		return noLandlock
@@ -101,11 +151,35 @@ func child(home string) int {
 		{"create a repo file", write(filepath.Join(home, "repo/new.go"))},
 		{"write a file in the profile", write(filepath.Join(home, ".claude-1/settings.json"))},
 		{"create a file in the profile", write(filepath.Join(home, ".claude-1/new.json"))},
+		{"create a file in the working directory", write(filepath.Join(root, "work/new"))},
+		{"create a temporary file", write(filepath.Join(root, "tmp/new"))},
+		{"write /dev/null", write(os.DevNull)},
+		{"create a file beside home", write(filepath.Join(root, "other/new"))},
 	}
 	for _, op := range ops {
 		fmt.Printf("%s: %s\n", op.name, verdict(op.do()))
 	}
 	return 0
+}
+
+// listOnlyBeneath leaves every folder but dir and what it holds unlistable,
+// with a Landlock domain that handles listing alone, as OpenShell's lets a
+// sandbox list only the folders its policy names.
+func listOnlyBeneath(dir string) error {
+	attr := rulesetAttr{handledAccessFS: accessReadDir}
+	ruleset, _, errno := syscall.Syscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return fmt.Errorf("%w: %v", errUnavailable, errno)
+	}
+	defer func() { _ = syscall.Close(int(ruleset)) }()
+	allow(int(ruleset), dir, accessReadDir)
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
+		return fmt.Errorf("setting no_new_privs: %w", errno)
+	}
+	if _, _, errno := syscall.Syscall(sysLandlockRestrictSelf, ruleset, 0, 0); errno != 0 {
+		return fmt.Errorf("enforcing the Landlock ruleset: %w", errno)
+	}
+	return nil
 }
 
 func verdict(err error) string {
