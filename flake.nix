@@ -59,9 +59,17 @@
           configPath ? ./sources,
           git ? pkgs.git,
           lefthookHooks ? import ./devshells/lefthook-hooks.nix,
+          # packages.openshell's: what an OpenShell sandbox can't use left out
+          # (wrapper.nix).
+          forOpenShell ? false,
         }:
         import ./package.nix {
-          inherit pkgs git lefthookHooks;
+          inherit
+            pkgs
+            git
+            lefthookHooks
+            forOpenShell
+            ;
           files = import ./lib/files.nix {
             inherit pkgs;
             rootPath = configPath;
@@ -109,13 +117,23 @@
         );
 
       packages = forAllSystems (
-        _: pkgs: {
+        system: pkgs:
+        {
           default = mkClaudeWith pkgs { };
           # Also on claude's PATH, for its SessionStart hook; a package of its
           # own for the shell functions that list, back up and restore sessions
           # (the terminal's claude.bash), which run it outside claude.
           claude-sessions = import ./packages/sessions { inherit pkgs; };
           playwright-mcp = import ./packages/playwright-mcp.nix { inherit pkgs; };
+        }
+        # The claude an OpenShell sandbox runs: openshell-nix's claude-sandbox
+        # --claude-flake builds it, from main as the terminal's nix run builds
+        # the default. It is the default without comma and the nixpkgs it pins,
+        # firebase-tools and the Playwright MCP, which that sandbox can't use
+        # and which were most of what it copied (wrapper.nix's forOpenShell).
+        # Linux only: OpenShell's sandboxes are Linux VMs, on a Mac too.
+        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
+          openshell = mkClaudeWith pkgs { forOpenShell = true; };
         }
       );
 
@@ -132,11 +150,15 @@
       );
 
       checks = forAllSystems (
-        system: _: {
+        system: _:
+        {
           claude = self.packages.${system}.default.passthru.tests.smoke;
           claude-launcher = self.packages.${system}.default.passthru.tests.launcher;
           # The committed lefthook-generated.yml is what the dev shell renders.
           lefthook-config = (mkLefthookShell system).mkConfigCheck self;
+        }
+        // nixpkgs.lib.optionalAttrs (self.packages.${system} ? openshell) {
+          claude-openshell = self.packages.${system}.openshell.passthru.tests.smoke;
         }
       );
 
