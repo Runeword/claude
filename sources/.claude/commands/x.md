@@ -7,15 +7,18 @@ disable-model-invocation: true
 Run an expert panel on this question: $ARGUMENTS
 
 If that starts with an effort flag (--low, --medium, --high, --xhigh or
---max), take the flag off the question and use it in step 1. If no question
+--max), take the flag off the question and use it in step 2. If no question
 is given, use the open question in this conversation.
 
-1. Launch 3 fresh general-purpose subagents in one message, so they run in
-   parallel, at the flag's effort level if one was given. Not forks: a fork
-   starts with this conversation and echoes it. Go up to 5 only if the
-   question needs more than 3 distinct angles.
-2. Give each one a different angle that fits the question. One of them is a
-   devil's advocate.
+1. First list the angles the question turns on: each a field or concern
+   whose experts would cite different sources or weigh a different risk.
+   The panel is one expert per angle plus one devil's advocate, 3 to 5 in
+   all: with fewer than two angles, look again; with more than four, keep
+   the four the pick depends on most. Don't merge angles to keep the count
+   down: the user asked for this panel, so its size is not a cost to cut.
+2. Launch them all as fresh general-purpose subagents in one message, so
+   they run in parallel, at the flag's effort level if one was given. Not
+   forks: a fork starts with this conversation and echoes it.
 3. Give each the same brief: the question, the constraints, and what this
    conversation already decided. A subagent sees no conversation and no
    memory, so the brief carries everything. Leave your own opinion out.
