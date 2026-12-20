@@ -17,6 +17,15 @@
 // terminal's claude.bash makes the caches the plugins keep in the profile
 // before the session starts.
 //
+// It finds them by listing the folders on that path, which an outer sandbox
+// can forbid: OpenShell's Landlock domain lets a sandbox list only the folders
+// its policy names, and neither / nor /home is one. Of a folder it can't list,
+// it grants only the entries that lead to what a shell command needs to write
+// (shellPaths): the working directory, the temporary folders and /dev/null.
+// Granting nothing there, as it did until December 2026, left every command in
+// an OpenShell sandbox unable to write /dev/null or to record the folder it
+// ended in, so that each reported a failure, and unable to write outside $HOME.
+//
 // It fails closed: when Landlock or anything else it needs is missing, it
 // refuses to run the command (exit 126). On systems other than Linux it runs
 // the command as is: there Claude Code's own sandbox already keeps shell
@@ -26,6 +35,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,7 +56,7 @@ func main() {
 	if err != nil {
 		fail(err.Error())
 	}
-	if err := confine(protectedDirs(home, os.Getenv("CLAUDE_CONFIG_DIR"))); err != nil {
+	if err := confine(protectedDirs(home, os.Getenv("CLAUDE_CONFIG_DIR")), shellPaths()); err != nil {
 		fail(fmt.Sprintf("refusing to run the command: %v", err))
 	}
 	shell, err := shellPath(os.Getenv("CLAUDE_CODE_SHELL"), os.Getenv("SHELL"))
@@ -97,6 +107,27 @@ func protectedDirs(home, config string) []string {
 	return dirs
 }
 
+// shellPaths lists what a shell command needs to write, for plan to grant
+// where it can't list a folder: the working directory; Claude Code's temporary
+// folder, $CLAUDE_CODE_TMPDIR or else os.tmpdir()'s $TMPDIR, $TMP or $TEMP,
+// where each command Claude Code hands over ends by writing the folder it
+// ended in, so that a cd carries over to the next command (claude-<id>-cwd,
+// in Claude Code 2.1.334); /tmp, os.tmpdir()'s default, where many programs
+// write whatever $TMPDIR says; and /dev/null, which each such command
+// redirects to before it runs anything.
+func shellPaths() []string {
+	var paths []string
+	if wd, err := os.Getwd(); err == nil {
+		paths = append(paths, wd)
+	}
+	for _, v := range []string{"CLAUDE_CODE_TMPDIR", "TMPDIR", "TMP", "TEMP"} {
+		if p := os.Getenv(v); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return append(paths, "/tmp", os.DevNull)
+}
+
 // resolve resolves the symbolic links in the part of path that exists.
 func resolve(path string) string {
 	rest := ""
@@ -123,7 +154,12 @@ type grant struct {
 // folder, and no folder on that path, whose entries then can't be made,
 // removed or renamed. Symbolic links are left out: a write through one is
 // checked where it lands.
-func plan(protected []string) []grant {
+//
+// It finds them by listing the folders on the path. Of a folder it can't list,
+// it grants only the entries that lead to a needed path, and the rest stays
+// unwritable. A needed path thus gets no more than a listing would have
+// granted: nothing on the path, nor in a protected folder.
+func plan(protected, needed []string) []grant {
 	isProtected := make(map[string]bool, len(protected))
 	onPath := make(map[string]bool)
 	for _, p := range protected {
@@ -140,25 +176,60 @@ func plan(protected []string) []grant {
 	}
 	sort.Strings(dirs)
 	var grants []grant
+	seen := make(map[string]bool)
+	add := func(p string, mode fs.FileMode) {
+		if onPath[p] || isProtected[p] || seen[p] {
+			return
+		}
+		seen[p] = true
+		switch {
+		case mode.IsDir():
+			grants = append(grants, grant{path: p, dir: true})
+		case mode.IsRegular():
+			grants = append(grants, grant{path: p})
+		}
+	}
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
-			continue // nothing in it is granted: it all stays unwritable
+			continue // only what leads to a needed path is granted, below
 		}
 		for _, e := range entries {
-			p := filepath.Join(d, e.Name())
-			if onPath[p] || isProtected[p] {
-				continue
-			}
-			switch {
-			case e.Type().IsDir():
-				grants = append(grants, grant{path: p, dir: true})
-			case e.Type().IsRegular():
-				grants = append(grants, grant{path: p})
+			add(filepath.Join(d, e.Name()), e.Type())
+		}
+	}
+	for _, p := range needed {
+		if e, ok := entryToward(p, onPath, isProtected); ok {
+			if info, err := os.Lstat(e); err == nil {
+				add(e, info.Mode())
 			}
 		}
 	}
 	return grants
+}
+
+// entryToward returns the entry beside the path that leads to p: of p and the
+// folders that hold it, symbolic links resolved, the one that sits in a folder
+// on the path. There is none for a path on the path, whose entries only a
+// listing finds, nor for one in a protected folder.
+func entryToward(p string, onPath, isProtected map[string]bool) (string, bool) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", false
+	}
+	entry := ""
+	for d := resolve(abs); ; d = filepath.Dir(d) {
+		if isProtected[d] {
+			return "", false
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return entry, entry != ""
+		}
+		if entry == "" && !onPath[d] && onPath[parent] {
+			entry = d
+		}
+	}
 }
 
 // shellPath is the shell Claude Code runs commands with, which the command it
