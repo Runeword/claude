@@ -17,6 +17,18 @@
   # The lefthook hooks of that repository, as its dev shell enables them (a
   # lefthook-hooks.nix): this one's by default, or a consumer's own.
   lefthookHooks,
+  # For the claude an OpenShell sandbox runs (flake.nix's packages.openshell):
+  # leaves out what that sandbox can't use, which was most of what it copied.
+  # Every sandbox there starts from a root disk that the VM driver builds from
+  # a tar of claude's closure, and builds again whenever the tar changes, at
+  # about a minute per GB. The sandbox has no nix, so comma and the nixpkgs
+  # source that COMMA_NIXPKGS_FLAKE pins run nothing there: 95,600 of the
+  # tar's 198,574 entries, measured in December 2026. It brings its own
+  # firebase-tools, the one whose commands it gives claude rules for, which
+  # this one's would shadow. And the Playwright MCP goes with its plugin: its
+  # browsers were 1.2 GB of the tar's 5.2 GB, and a session there has no
+  # browser now, not even for a page it serves itself.
+  forOpenShell ? false,
 }:
 
 let
@@ -108,6 +120,24 @@ let
     "mcp__*__browser_run_code_unsafe"
     "mcp__plugin_playwright-mcp_playwright-mcp__browser_run_code_unsafe"
   ];
+  # What goes on claude's PATH but in the OpenShell package (forOpenShell),
+  # where it stays in the same place, so that the default's PATH is as it was.
+  hostOnly = pkgs.lib.optionals (!forOpenShell);
+  # The plugins, but in the OpenShell package the Playwright MCP's, whose
+  # server isn't on that claude's PATH: a plugin claude-launch couldn't start
+  # is one it doesn't offer.
+  plugins =
+    if forOpenShell then
+      {
+        source = "${builtins.path {
+          name = "claude-plugins";
+          path = files.source ".claude/plugins";
+          filter = path: _: baseNameOf path != "playwright-mcp";
+        }}";
+        target = ".claude/plugins";
+      }
+    else
+      ".claude/plugins";
 
   tools = [
     claudeStatusline
@@ -134,17 +164,19 @@ let
     # claude-format reads its input and lefthook's config with jq: listed so the
     # hook doesn't depend on the caller's PATH.
     pkgs.jq
-    # firebase CLI on claude's PATH so sessions can run `firebase …`. The
-    # terminal ships it for the interactive shell too (usually inherited here),
-    # but it is listed so availability doesn't depend on the caller's PATH.
-    # Auth is a scoped service account, not your personal `firebase login`:
-    # CLAUDE_SANDBOX_ALLOW_FIREBASE=1 (`firebase` in the leader `cc` picker,
-    # wired through the terminal's claude.bash) makes claude-sandbox.bash read
-    # the least-privilege SA key from `pass` (entry claude/firebase-sa-key) and
-    # mount it read-only as Application Default Credentials for that session;
-    # ~/.config/configstore stays masked. On macOS, claude-macos.bash hands it
-    # over instead.
-    pkgs.firebase-tools
+  ]
+  # firebase CLI on claude's PATH so sessions can run `firebase …`. The
+  # terminal ships it for the interactive shell too (usually inherited here),
+  # but it is listed so availability doesn't depend on the caller's PATH.
+  # Auth is a scoped service account, not your personal `firebase login`:
+  # CLAUDE_SANDBOX_ALLOW_FIREBASE=1 (`firebase` in the leader `cc` picker,
+  # wired through the terminal's claude.bash) makes claude-sandbox.bash read
+  # the least-privilege SA key from `pass` (entry claude/firebase-sa-key) and
+  # mount it read-only as Application Default Credentials for that session;
+  # ~/.config/configstore stays masked. On macOS, claude-macos.bash hands it
+  # over instead.
+  ++ hostOnly [ pkgs.firebase-tools ]
+  ++ [
     # jira-cli, listed for the same reason. Auth: CLAUDE_SANDBOX_ALLOW_JIRA=1
     # (`jira` in the `cc` picker) makes claude-sandbox.bash export claude's own
     # API token from `pass` (entry claude/jira-token, not your alias's
@@ -152,12 +184,14 @@ let
     # session's own config, ~/.config/.jira/claude.yml. On macOS,
     # claude-macos.bash does.
     pkgs.jira-cli-go
-    # comma with nix-index-database's prebuilt index: `, -p <cmd>` names the
-    # nixpkgs packages that ship bin/<cmd>, offline. The always-on rule
-    # sources/.claude/rules/nix-run.md has claude look a missing command up this
-    # way, then run it with `nix shell` from the nixpkgs pinned below, never
-    # install it.
-    nix-index-database.packages.${pkgs.stdenv.hostPlatform.system}.comma-with-db
+  ]
+  # comma with nix-index-database's prebuilt index: `, -p <cmd>` names the
+  # nixpkgs packages that ship bin/<cmd>, offline. The always-on rule
+  # sources/.claude/rules/nix-run.md has claude look a missing command up this
+  # way, then run it with `nix shell` from the nixpkgs pinned below, never
+  # install it.
+  ++ hostOnly [ nix-index-database.packages.${pkgs.stdenv.hostPlatform.system}.comma-with-db ]
+  ++ [
     # Runtimes for MCP servers launched from a plugin .mcp.json rather than being
     # Nix-packaged: nodejs/npx for figma-mcp; uv/uvx + python for the pure-Python
     # servers (nix-mcp, aws-api-mcp, google-workspace-mcp). uvx fetches the pinned
@@ -168,8 +202,8 @@ let
     pkgs.nodejs
     pkgs.uv
     pkgs.python312
-    playwrightMcpPkg
   ]
+  ++ hostOnly [ playwrightMcpPkg ]
   ++ formatToolchain
   # Deps for claude's built-in `/sandbox` on Linux (Seatbelt is built in on macOS).
   # Recent claude-code turns that sandbox ON by default when these sit on PATH; it
@@ -191,7 +225,7 @@ let
     # User-level skills, such as /x: claude.bash clears the profile's
     # skills/ at each launch, so they ship as commands/<name>.md files.
     ".claude/commands"
-    ".claude/plugins"
+    plugins
     ".claude/settings.json"
     # The per-OS sandbox overlays claude.bash merges into each profile.
     ".claude/settings.linux.json"
@@ -238,6 +272,10 @@ let
       inherit pathPrefix;
       staticEnv = {
         RTK_TELEMETRY_DISABLED = "1";
+      }
+      # Not in the OpenShell package, which leaves comma out, and with it the
+      # nixpkgs source this pins.
+      // pkgs.lib.optionalAttrs (!forOpenShell) {
         # The nixpkgs claude runs missing commands from: this flake's locked
         # input, already in the store, so resolving it downloads nothing (plain
         # `nixpkgs#` goes through the host's registry: maybe another revision,
@@ -270,8 +308,12 @@ let
       ];
     };
     passthru.tests.smoke = permeance.tests.mkSmoke {
-      name = "claude";
-      description = "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted, turn auto-compact off and keep the classic renderer, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, rtk puts the shim first on the PATH of what it runs, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
+      name = if forOpenShell then "claude-openshell" else "claude";
+      description =
+        if forOpenShell then
+          "Verify the OpenShell package's claude as the default's test does, but that comma, firebase and the Playwright MCP are off claude's PATH, that nothing pins a nixpkgs for comma, and that no plugin starts the Playwright MCP"
+        else
+          "Verify claude binary executes and takes its live config from CLAUDE_SOURCES_ROOT, not PERMEANCE_ROOT, refuses a live tree without its settings.json, settings.json, plugin hook and plugin MCP commands resolve, keep CLAUDE.local.md files out of context, keep the bypass-mode warning accepted, turn auto-compact off and keep the classic renderer, git-allowlist-hook blocks when it can't run, the git hook and shim, built with the bundled allowlist, allow reads and refuse tag, branch, config and remote writes, commit, merge, push, pull and reset, ignore a list the environment names, and list what they allow, rtk puts the shim first on the PATH of what it runs, claude starts with the read-only Explore agent and its own build's guard, which blocks writes, memory changes are asked for and held until Claude's work is done, the status line renders, claude-format runs a repository's own lefthook formatters, only those, and the built-in ones elsewhere, comma looks packages up offline, the Playwright MCP starts in its scratch home with its testing and devtools tools, claude denies its unsafe tool and no plugin attaches it to an outside browser or widens its reach, and the Go and Lua language servers keep their caches where the sandbox can write";
       script = ''
         # claude-code does not expose a config-loading probe that works in a
         # sandbox without auth/network. This only verifies the wrapper's binary
@@ -334,36 +376,39 @@ let
         # The Playwright MCP (packages/playwright-mcp.nix) starts from its
         # wrapper, in its own scratch home, and offers the testing and devtools
         # tools the wrapper turns on. Spoken to through a FIFO: a pipe would
-        # close its stdin, and the server with it, before it answers.
-        mcpDir=$(mktemp -d)
-        mkfifo "$mcpDir/in"
-        ${playwrightMcpPkg}/bin/playwright-mcp --headless < "$mcpDir/in" > "$mcpDir/out" 2> "$mcpDir/err" &
-        mcpPid=$!
-        exec 3> "$mcpDir/in"
-        mcpSay() { (trap "" PIPE; printf '%s\n' "$@" >&3) || true; }
-        mcpWait() {
-          for _ in $(seq 60); do
-            ${pkgs.jq}/bin/jq -e --argjson id "$1" 'select(.id == $id)' "$mcpDir/out" > /dev/null 2>&1 && return 0
-            sleep 1
-          done
-          return 1
-        }
-        mcpSay '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
-        if mcpWait 1; then
-          mcpSay '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-          mcpWait 2 || true
-        fi
-        exec 3>&-
-        kill "$mcpPid" 2> /dev/null || true
-        wait "$mcpPid" 2> /dev/null || true
-        mcpTools=$(${pkgs.jq}/bin/jq -r 'select(.id == 2) | .result.tools[].name' "$mcpDir/out" 2> /dev/null || true)
-        for tool in browser_navigate browser_verify_value browser_start_tracing; do
-          if grep -qx -- "$tool" <<< "$mcpTools"; then
-            ok "the Playwright MCP offers $tool"
-          else
-            fail "the Playwright MCP doesn't offer $tool: $(head -c 300 "$mcpDir/err")"
+        # close its stdin, and the server with it, before it answers. Not in
+        # the OpenShell package, which leaves it out.
+        ${pkgs.lib.optionalString (!forOpenShell) ''
+          mcpDir=$(mktemp -d)
+          mkfifo "$mcpDir/in"
+          ${playwrightMcpPkg}/bin/playwright-mcp --headless < "$mcpDir/in" > "$mcpDir/out" 2> "$mcpDir/err" &
+          mcpPid=$!
+          exec 3> "$mcpDir/in"
+          mcpSay() { (trap "" PIPE; printf '%s\n' "$@" >&3) || true; }
+          mcpWait() {
+            for _ in $(seq 60); do
+              ${pkgs.jq}/bin/jq -e --argjson id "$1" 'select(.id == $id)' "$mcpDir/out" > /dev/null 2>&1 && return 0
+              sleep 1
+            done
+            return 1
+          }
+          mcpSay '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
+          if mcpWait 1; then
+            mcpSay '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+            mcpWait 2 || true
           fi
-        done
+          exec 3>&-
+          kill "$mcpPid" 2> /dev/null || true
+          wait "$mcpPid" 2> /dev/null || true
+          mcpTools=$(${pkgs.jq}/bin/jq -r 'select(.id == 2) | .result.tools[].name' "$mcpDir/out" 2> /dev/null || true)
+          for tool in browser_navigate browser_verify_value browser_start_tracing; do
+            if grep -qx -- "$tool" <<< "$mcpTools"; then
+              ok "the Playwright MCP offers $tool"
+            else
+              fail "the Playwright MCP doesn't offer $tool: $(head -c 300 "$mcpDir/err")"
+            fi
+          done
+        ''}
 
         # claude starts with browser_run_code_unsafe denied (denyPlaywrightUnsafe).
         for rule in ${pkgs.lib.escapeShellArgs denyPlaywrightUnsafe}; do
@@ -399,11 +444,24 @@ let
             fi
           done
         done
-        if [ "$playwrightServers" -gt 0 ]; then
-          ok "a plugin starts the Playwright MCP"
-        else
-          fail "no plugin starts the Playwright MCP (sources/.claude/plugins/playwright-mcp)"
-        fi
+        ${
+          if forOpenShell then
+            ''
+              if [ "$playwrightServers" -eq 0 ]; then
+                ok "no plugin starts the Playwright MCP, which the OpenShell package leaves out"
+              else
+                fail "a plugin starts the Playwright MCP, which the OpenShell package leaves out"
+              fi
+            ''
+          else
+            ''
+              if [ "$playwrightServers" -gt 0 ]; then
+                ok "a plugin starts the Playwright MCP"
+              else
+                fail "no plugin starts the Playwright MCP (sources/.claude/plugins/playwright-mcp)"
+              fi
+            ''
+        }
 
         # A git command git-allowlist-hook can't vet (its binary missing, a
         # timeout) is blocked rather than let through; git-shim still checks the
@@ -763,13 +821,36 @@ let
         fmtIs "doesn't run the config of a repository other than the session's" "$fmt/commands/other.txt" hello
         fmtIs "formats Go with gofmt in a repository other than the session's" "$fmt/commands/y.go" "$(printf '%b' "$gofmted")"
 
-        # The lookup nix-run.md relies on: comma on claude's PATH finds the
-        # package that ships a command in its bundled index, with no network.
-        if PATH="$claudePath" , -p rg | grep -qx -- '- ripgrep.out'; then
-          ok "comma looks up rg's package offline"
-        else
-          fail "comma lookup failed: $(PATH="$claudePath" , -p rg 2>&1)"
-        fi
+        ${
+          if forOpenShell then
+            ''
+              # What the OpenShell package leaves out is off claude's PATH, and
+              # nothing pins a nixpkgs for comma, so neither that source nor
+              # the browsers are in claude's closure.
+              for cmd in , firebase playwright-mcp; do
+                if PATH="$claudePath" command -v "$cmd" > /dev/null; then
+                  fail "on claude's PATH, which the OpenShell package leaves it off: $cmd"
+                else
+                  ok "off claude's PATH, as the OpenShell package leaves it: $cmd"
+                fi
+              done
+              if grep -aqF COMMA_NIXPKGS_FLAKE ${self}/bin/claude; then
+                fail "claude pins a nixpkgs for comma (COMMA_NIXPKGS_FLAKE)"
+              else
+                ok "claude pins no nixpkgs for comma"
+              fi
+            ''
+          else
+            ''
+              # The lookup nix-run.md relies on: comma on claude's PATH finds the
+              # package that ships a command in its bundled index, with no network.
+              if PATH="$claudePath" , -p rg | grep -qx -- '- ripgrep.out'; then
+                ok "comma looks up rg's package offline"
+              else
+                fail "comma lookup failed: $(PATH="$claudePath" , -p rg 2>&1)"
+              fi
+            ''
+        }
 
         # Plugin language servers run inside the sandbox, where ~/.cache is
         # read-only: gopls quits when it cannot make its cache there, so go-lsp
