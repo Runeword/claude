@@ -32,7 +32,7 @@ func TestPlan(t *testing.T) {
 	touch(t, home, ".claude-1/settings.json", ".claude.json")
 	link(t, filepath.Join(home, ".claude-1/projects/p/memory"), filepath.Join(home, "memory-link"))
 	granted := make(map[string]bool) // path → dir
-	for _, g := range plan(protectedDirs(home, "")) {
+	for _, g := range plan(protectedDirs(home, ""), nil) {
 		granted[g.path] = g.dir
 	}
 	tests := []struct {
@@ -58,6 +58,77 @@ func TestPlan(t *testing.T) {
 				t.Errorf("granted = %v (folder %v), want %v (folder %v)", ok, dir, tt.granted, tt.dir)
 			}
 		})
+	}
+}
+
+// TestPlanUnlistable plans beside a folder on the path that can't be listed,
+// as OpenShell's Landlock domain leaves / and /home: of what it holds, only the
+// entries that lead to a needed path are granted, and never one on the path
+// or in a projects folder.
+func TestPlanUnlistable(t *testing.T) {
+	root := tempDir(t)
+	home := filepath.Join(root, "home")
+	mkdirs(t, root, "home/.claude-1/projects/p", "home/repo", "work/sub", "tmp/nix-shell.x", "other")
+	touch(t, root, "notes.txt")
+	unlistable(t, root)
+	needed := []string{
+		filepath.Join(root, "work/sub"),
+		filepath.Join(root, "tmp/nix-shell.x"),
+		filepath.Join(root, "notes.txt"),
+		filepath.Join(root, "gone/x"),
+		filepath.Join(home, ".claude-1/projects/p"),
+		home,
+		filepath.Join(home, "repo"),
+	}
+	granted := make(map[string]bool) // path → dir
+	times := make(map[string]int)
+	for _, g := range plan(protectedDirs(home, ""), needed) {
+		granted[g.path] = g.dir
+		times[g.path]++
+	}
+	tests := []struct {
+		name    string
+		path    string
+		granted bool
+		dir     bool
+	}{
+		{"the folder the working directory is in", "work", true, true},
+		{"the temporary folder", "tmp", true, true},
+		{"a file a needed path names", "notes.txt", true, false},
+		{"a folder no needed path leads to", "other", false, false},
+		{"a needed folder that is gone", "gone", false, false},
+		{"a folder in home, which it lists", "home/repo", true, true},
+		{"home itself", "home", false, false},
+		{"its projects folder", "home/.claude-1/projects", false, false},
+		{"a project", "home/.claude-1/projects/p", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, ok := granted[filepath.Join(root, tt.path)]
+			if ok != tt.granted || dir != tt.dir {
+				t.Errorf("granted = %v (folder %v), want %v (folder %v)", ok, dir, tt.granted, tt.dir)
+			}
+		})
+	}
+	for p, n := range times {
+		if n > 1 {
+			t.Errorf("%s granted %d times", p, n)
+		}
+	}
+}
+
+func TestShellPaths(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_TMPDIR", "/claude-tmp")
+	t.Setenv("TMPDIR", "/tmpdir")
+	t.Setenv("TMP", "")
+	t.Setenv("TEMP", "/temp")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{wd, "/claude-tmp", "/tmpdir", "/temp", "/tmp", "/dev/null"}
+	if got := shellPaths(); !reflect.DeepEqual(got, want) {
+		t.Errorf("shellPaths = %q, want %q", got, want)
 	}
 }
 
@@ -100,6 +171,20 @@ func tempDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// unlistable takes the read permission off dir, so that it can't be listed but
+// what it holds can still be reached, and gives it back once the test is done.
+// A test run as root, which lists it all the same, is skipped.
+func unlistable(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("lists a folder without read permission, as root does")
+	}
 }
 
 func mkdirs(t *testing.T, root string, dirs ...string) {
