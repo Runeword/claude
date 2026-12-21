@@ -3,11 +3,11 @@
     "ast-grep-skill": {
       "flake": false,
       "locked": {
-        "lastModified": 1793760842,
-        "narHash": "sha256-HFZVX/UYsct8EMtkczBGJNr9RjjDz77zY6SHS1WlKkc=",
+        "lastModified": 1796921568,
+        "narHash": "sha256-ShhAUE04pn/Rj1L2B0z31fg6cO7V3vAzrYV8ub90QU4=",
         "owner": "ast-grep",
         "repo": "agent-skill",
-        "rev": "0613dc7f82bbfb3b557380b54726b92f73358460",
+        "rev": "eeaf83b410a230308f611dccdb8c701c1c667e20",
         "type": "github"
       },
       "original": {
