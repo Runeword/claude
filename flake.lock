@@ -1,21 +1,5 @@
 {
   "nodes": {
-    "ast-grep-skill": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1793760842,
-        "narHash": "sha256-HFZVX/UYsct8EMtkczBGJNr9RjjDz77zY6SHS1WlKkc=",
-        "owner": "ast-grep",
-        "repo": "agent-skill",
-        "rev": "0613dc7f82bbfb3b557380b54726b92f73358460",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ast-grep",
-        "repo": "agent-skill",
-        "type": "github"
-      }
-    },
     "claude-sandbox": {
       "inputs": {
         "nixpkgs": [
@@ -118,7 +102,6 @@
     },
     "root": {
       "inputs": {
-        "ast-grep-skill": "ast-grep-skill",
         "claude-sandbox": "claude-sandbox",
         "lefthook": "lefthook",
         "nix-index-database": "nix-index-database",
