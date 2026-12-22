@@ -20,17 +20,11 @@
   inputs.nix-index-database.url = "github:nix-community/nix-index-database";
   inputs.nix-index-database.inputs.nixpkgs.follows = "nixpkgs";
 
-  inputs.ast-grep-skill = {
-    url = "github:ast-grep/agent-skill";
-    flake = false;
-  };
-
   outputs =
     inputs@{
       self,
       nixpkgs,
       lefthook,
-      ast-grep-skill,
       ...
     }:
     let
@@ -171,7 +165,6 @@
             packages = [ pkgs.go ];
             inputsFrom = [ (mkLefthookShell system) ];
           };
-          ast-grep = import ./modules/ast-grep.nix { inherit pkgs ast-grep-skill; };
         }
       );
     };
