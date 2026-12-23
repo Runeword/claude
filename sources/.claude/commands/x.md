@@ -26,13 +26,15 @@ is given, use the open question in this conversation.
    search, primary sources first: official docs, standards, well-known tools
    and books. It reports in under 300 words: the main principles, each with a
    named source, then one recommendation for this case.
-5. When all are back, list the claims your answer will rest on, each with
-   the source cited for it: the principles they agree on and the facts the
-   pick depends on. Hand them to one more subagent, launched as in step 2,
-   which opens each source and says whether it supports the claim, quoting
-   the line that does. Drop a claim its source doesn't support, and mark
-   one whose source it couldn't open as unverified. Experts running on one
-   model share its mistakes, so a claim counts for what its source says,
+5. When all are back, list every claim from their reports that your answer
+   will state, each with the source cited for it. Hand them to one more
+   subagent, launched as in step 2, which opens each source and says
+   whether it supports the claim, quoting the line that does. Send all of
+   them, minor ones too: a claim you didn't send doesn't go in the answer,
+   not even as unverified. Drop a claim its source doesn't support, and cut
+   one it supports only in part down to that part. Mark a claim whose source
+   couldn't be opened, or that has none, as unverified. Experts running on
+   one model share its mistakes, so a claim counts for what its source says,
    not for how many of them make it.
 6. Then answer with:
    - the facts the question turns on, such as what each option is and how
