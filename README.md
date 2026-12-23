@@ -97,7 +97,7 @@ A session started inside that checkout can then edit the config it runs with, it
 │ MAIN SESSION, step 5                                             │
 │   supported ────────────────────► keep it                        │
 │   supported only in part ───────► cut it down to that part       │
-│   not supported ────────────────► drop it                        │
+│   unsupported or unmentioned ───► drop it                        │
 │   no source, or it won't open ──► keep it, marked unverified     │
 │   a claim counts for what its source says, not for how many      │
 │   experts make it                                                │
