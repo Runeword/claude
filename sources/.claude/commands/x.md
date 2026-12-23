@@ -31,11 +31,11 @@ is given, use the open question in this conversation.
    subagent, launched as in step 2, which opens each source and says
    whether it supports the claim, quoting the line that does. Send all of
    them, minor ones too: a claim you didn't send doesn't go in the answer,
-   not even as unverified. Drop a claim its source doesn't support, and cut
-   one it supports only in part down to that part. Mark a claim whose source
-   couldn't be opened, or that has none, as unverified. Experts running on
-   one model share its mistakes, so a claim counts for what its source says,
-   not for how many of them make it.
+   not even as unverified. Drop a claim its source doesn't support or
+   doesn't mention, and cut one it supports only in part down to that
+   part. Mark a claim whose source couldn't be opened, or that has none, as
+   unverified. Experts running on one model share its mistakes, so a claim
+   counts for what its source says, not for how many of them make it.
 6. Then answer with:
    - the facts the question turns on, such as what each option is and how
      they differ;
