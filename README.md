@@ -44,3 +44,70 @@ CLAUDE_SOURCES_ROOT=$HOME/claude/sources claude
 ```
 
 A session started inside that checkout can then edit the config it runs with, its git allowlist included: CLAUDE.md says why, and how to avoid it.
+
+## The `/x` panel
+
+`/x <question>` (`sources/.claude/commands/x.md`) answers with a panel of subagents: one expert per angle the question turns on and a devil's advocate, 3 to 5 in all, each searching the web from its angle. Before it answers, one more subagent opens the source behind every claim the answer will state, so a claim counts for what its source says, not for how many experts make it. A first argument from `--low` to `--max` sets the subagents' effort. A run with `--high`, three angles and a devil's advocate:
+
+```
+ you: /x --high <question>
+  │
+  ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ MAIN SESSION, steps 1 to 3: sees the conversation                │
+│  • takes --high off the question                                 │
+│  • lists the angles: 2 to 4 experts, plus a devil's advocate     │
+│  • writes one brief: the question, constraints, what's decided,  │
+│    leaving its own opinion out                                   │
+│  • launches them all in one message, as fresh general-purpose    │
+│    subagents at effort "high"                                    │
+└──┬───────────────────────────────────────────────────────────────┘
+   │ the brief + one angle each, all at once
+   │   ┌────────────────────────┐
+   ├──►│ expert: angle A        ├──┐  step 4, each expert:
+   │   └────────────────────────┘  │  • searches the web, primary
+   │   ┌────────────────────────┐  │    sources first
+   ├──►│ expert: angle B        ├──┤  • reports in under 300 words:
+   │   └────────────────────────┘  │    principles, each with a
+   │   ┌────────────────────────┐  │    source, and one
+   ├──►│ expert: angle C        ├──┤    recommendation
+   │   └────────────────────────┘  │
+   │   ┌────────────────────────┐  │
+   └──►│ devil's advocate       ├──┤
+       └────────────────────────┘  │
+   ┌───────────────────────────────┘ 4 reports
+   ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ MAIN SESSION, step 5                                             │
+│  • lists every claim from the reports that the answer will       │
+│    state, each with the source cited for it                      │
+│  • sends all of them, minor ones too: a claim it doesn't send    │
+│    stays out of the answer, even as unverified                   │
+└──┬───────────────────────────────────────────────────────────────┘
+   │ every claim + its source
+   ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ CHECKER: one more fresh subagent, launched as in step 2          │
+│  • opens each source                                             │
+│  • says whether it supports the claim, quoting the line          │
+└──┬───────────────────────────────────────────────────────────────┘
+   │ a verdict per claim
+   ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ MAIN SESSION, step 5                                             │
+│   supported ────────────────────► keep it                        │
+│   supported only in part ───────► cut it down to that part       │
+│   not supported ────────────────► drop it                        │
+│   no source, or it won't open ──► keep it, marked unverified     │
+│   a claim counts for what its source says, not for how many      │
+│   experts make it                                                │
+└──┬───────────────────────────────────────────────────────────────┘
+   ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ MAIN SESSION, step 6: the answer                                 │
+│   facts → what they agree on, with sources → where they          │
+│   disagree, and why → one pick, and what would change it         │
+└──┬───────────────────────────────────────────────────────────────┘
+   ▼
+  you
+```
